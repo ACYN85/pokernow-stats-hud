@@ -1,10 +1,39 @@
-body { margin:0; width:280px; color:#ecfdf5; background:#0a1915; font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-main { padding:15px; }
-h1 { margin:0 0 8px; font-size:15px; }
-p { margin:8px 0; color:#a7c8c1; }
-button { width:100%; margin:4px 0; padding:10px; color:#bdece4; background:#12352e; border:1px solid #28534c; border-radius:5px; cursor:pointer; font:inherit; }
-#pnhud-open-settings { color:#052e2b; background:#5eead4; font-weight:700; }
-button:focus-visible { outline:2px solid #5eead4; outline-offset:2px; }
-button:disabled { cursor:default; opacity:.5; }
-#pnhud-popup-feedback,#pnhud-compatibility-scope { font-size:11px; }
-.build-id { color:#5eead4; font:700 9px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace; overflow-wrap:anywhere; }
+* { box-sizing: border-box; }
+/* Percentage cap preserves Chrome action-popup intrinsic sizing. */
+body { margin:0; width:280px; max-width:100%; color:#ecfdf5; background:#0a1915; font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+main { padding:16px; }
+header { margin-bottom:16px; }
+h1 { margin:0; font-size:18px; font-weight:700; letter-spacing:-.3px; }
+h1 span { color:#99f6e4; font-weight:500; }
+p { margin:0; }
+.visibility-card { padding:13px; border:1px solid #28534c; border-radius:10px; background:#102a24; }
+.eyebrow { color:#a7c8c1; font-size:10px; font-weight:700; letter-spacing:.5px; text-transform:uppercase; }
+#pnhud-popup-status { margin-top:6px; font-size:17px; font-weight:700; line-height:1.3; }
+.tracking-help { margin:8px 0; color:#b8d4cd; font-size:11px; }
+.popup-counts { margin:12px 0; }
+.popup-counts div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 10px; margin-top:6px; }
+.popup-counts dt { color:#b8d4cd; font-size:11px; }
+.popup-counts dd { margin:0; color:#99f6e4; font-size:12px; font-weight:600; }
+button { width:100%; min-height:36px; padding:8px 10px; border:1px solid #3e7167; border-radius:7px; color:#d9fffa; background:#153d33; cursor:pointer; font:600 12px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+button:hover:not(:disabled) { background:#1d4d41; border-color:#69b9a7; }
+#pnhud-toggle-hud { color:#052e2b; background:#5eead4; border-color:#5eead4; }
+#pnhud-toggle-hud:hover:not(:disabled) { background:#99f6e4; border-color:#99f6e4; }
+#pnhud-open-settings { display:flex; align-items:center; justify-content:space-between; margin-top:8px; }
+button:focus-visible, summary:focus-visible { outline:2px solid #99f6e4; outline-offset:3px; }
+button:disabled { cursor:default; opacity:.55; }
+#pnhud-popup-feedback { min-height:32px; margin-top:10px; color:#b8d4cd; font-size:11px; overflow-wrap:anywhere; }
+.recovery { margin-top:12px; }
+.recovery summary { cursor:pointer; color:#99f6e4; font-weight:600; padding:4px 0; }
+#pnhud-popup-visibility { margin-top:9px; font-weight:600; }
+footer { margin-top:10px; padding-top:10px; border-top:1px solid #28534c; color:#9dbbb3; font-size:10px; }
+.build-id { margin-top:3px; font:10px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; overflow-wrap:anywhere; }
+body { background:var(--pnhud-panel,#0a1915); color:var(--pnhud-foreground,#ecfdf5); }
+h1 span, #pnhud-popup-status { color:var(--pnhud-accent,#99f6e4); }
+:where(.visibility-card,.recovery) { background:var(--pnhud-panel,#10241f); }
+.visibility-card { background:var(--pnhud-control,#10241f); }
+.eyebrow,.tracking-help,.popup-counts dt,.popup-counts dd,footer,#pnhud-popup-feedback { color:var(--pnhud-muted,#b8d4cd); }
+#pnhud-toggle-hud { background:var(--pnhud-accent,#5eead4); color:var(--pnhud-on-accent,#052e2b); border-color:var(--pnhud-accent,#5eead4); }
+#pnhud-open-settings { background:var(--pnhud-control,#153d33); color:var(--pnhud-foreground,#ecfdf5); }
+#pnhud-toggle-hud:hover:not(:disabled) { background:var(--pnhud-accent,#5eead4); border-color:var(--pnhud-outer-border,#5eead4); filter:brightness(.97); }
+button:focus-visible, summary:focus-visible { outline-color:var(--pnhud-accent,#99f6e4); }
+.recovery summary { color:var(--pnhud-accent,#99f6e4); }

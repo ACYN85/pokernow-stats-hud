@@ -71,7 +71,309 @@
   }
 
   function currentActor(state) {
-    return state && (state.pITT || state.cPI) || null;
+    if (!state) return null;
+    if (state.pITT && state.pITT !== CLEANUP_SENTINEL) return state.pITT;
+    return state.cPI && state.cPI !== CLEANUP_SENTINEL ? state.cPI : null;
+  }
+
+  // Work in exact hundredths only inside the proof. Keep source units in every
+  // event and checkpoint. Do not round an unsupported wire amount to fit.
+  function chipUnits(value) {
+    if (!numeric(value) || value < 0) return null;
+    if (Number.isSafeInteger(value)) return BigInt(value) * 100n;
+    var scaled = Math.round(value * 100);
+    return Number.isSafeInteger(scaled) && scaled / 100 === value ? BigInt(scaled) : null;
+  }
+
+  // The client uses this amount for the table's 7-2 option. A separate
+  // banner and result map describe the side award.
+  function bountyAmount(value) {
+    if (value == null || value === false || value === '' || value === CLEANUP_SENTINEL || value === '0') return 0;
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+
+  function bountyResultClear(state) {
+    var banner = state.showingSevenDeuceBounty, result = state.sevenDeuceResult;
+    return (banner == null || banner === false || banner === 0 || banner === CLEANUP_SENTINEL) &&
+      (result == null || result === CLEANUP_SENTINEL ||
+        isObject(result) && Object.values(result).every(value => value === CLEANUP_SENTINEL));
+  }
+
+  function hasExtraBoard(boards) {
+    return isObject(boards) && Object.keys(boards).some(key => key !== '1' && boards[key] !== CLEANUP_SENTINEL);
+  }
+
+  function changedAfterPayout(previous, current, roster) {
+    if (phaseToStreet(previous?.gT) !== 'terminal' || !isObject(previous.gameResult) ||
+        !Object.values(previous.gameResult).some(r => numeric(r?.gained) && r.gained > 0)) return false;
+    return phaseToStreet(current.gT) !== 'terminal' || previous.pot !== current.pot ||
+      Object.values(current.tB || {}).some(v => v !== 0 && v !== CLEANUP_SENTINEL) ||
+      roster.some(id => previous.players?.[id]?.stack !== current.players?.[id]?.stack ||
+        previous.gameResult[id]?.gained !== current.gameResult?.[id]?.gained);
+  }
+
+  function settledPokerPlayUnchanged(previous, current) {
+    return phaseToStreet(previous?.gT) === 'terminal' && phaseToStreet(current.gT) === 'terminal' &&
+      previous.pot === 0 && current.pot === 0 &&
+      [previous.tB,current.tB].every(wagers => isObject(wagers) &&
+        Object.values(wagers).every(value => value === 0 || value === CLEANUP_SENTINEL)) &&
+      ['gameResult','iHPI','pGS','oTC','pITT','cPI'].every(field =>
+        JSON.stringify(previous[field]) === JSON.stringify(current[field])) &&
+      JSON.stringify(revealedParticipants(previous).sort()) === JSON.stringify(revealedParticipants(current).sort());
+  }
+
+  // The display result identifies the recipient. The ordered stack changes
+  // must independently account for the complete side transfer.
+  function bountyPayoutFailure(hand, previous, current, patch) {
+    if (!settledPokerPlayUnchanged(previous,current)) return 'bounty-poker-terminal-changed';
+    var proof = hand.postedOpening;
+    var rows = current.sevenDeuceResult;
+    if (hand.bountyPayout) {
+      if (!bountyResultClear(current) && (bountyResultClear(previous) || !isObject(rows) ||
+          JSON.stringify(rows) !== JSON.stringify(previous.sevenDeuceResult))) return 'bounty-redisplay-changed';
+      var stacksStable = Object.keys(previous.players || {}).length === Object.keys(current.players || {}).length &&
+        Object.keys(previous.players || {}).every(id => Object.hasOwn(current.players || {},id) &&
+          previous.players[id]?.stack === current.players[id]?.stack);
+      return stacksStable ? null : 'bounty-post-transfer-stack-change';
+    }
+    if (!bountyResultClear(previous) || patch.showingSevenDeuceBounty !== true ||
+        !isObject(patch.sevenDeuceResult) || !isObject(rows)) return 'bounty-transfer-marker-unproved';
+    var results = Object.entries(rows).filter(([,row]) => row !== CLEANUP_SENTINEL);
+    var winners = results.filter(([,row]) => numeric(row?.gained) && row.gained > 0);
+    if (winners.length !== 1) return 'bounty-recipient-unproved';
+    var [winner, result] = winners[0];
+    var bounty = chipUnits(proof.bounty), credit = chipUnits(result.gained);
+    if (!proof.clockwise.includes(winner) || !(previous.gameResult?.[winner]?.gained > 0) ||
+        credit === null || credit !== bounty * BigInt(proof.clockwise.length - 1)) return 'bounty-credit-unreconciled';
+    var allPlayers = new Set([...Object.keys(previous.players || {}), ...Object.keys(current.players || {})]);
+    for (var id of allPlayers) {
+      var before = previous.players?.[id], after = current.players?.[id];
+      if (!proof.clockwise.includes(id)) {
+        if (before?.stack !== after?.stack) return 'bounty-outsider-stack-change';
+        continue;
+      }
+      var prior = chipUnits(before?.stack), final = chipUnits(after?.stack);
+      if (prior === null || final === null || patch.players?.[id]?.stack !== after.stack ||
+          final - prior !== (id === winner ? credit : -bounty)) return 'bounty-stack-transfer-unreconciled';
+    }
+    if (results.some(([id,row]) => !proof.clockwise.includes(id) ||
+        id !== winner && (!numeric(row?.gained) || row.gained !== 0 && chipUnits(-row.gained) !== bounty))) return 'bounty-result-unreconciled';
+    var last = hand.observations.at(-1);
+    if (!last || !terminalReadinessForHand(hand).ready) return 'bounty-prior-settlement-unproved';
+    hand.bountyPayout = { ordinarySequence: last.sequence };
+    return null;
+  }
+
+  function ordinaryObservations(hand) {
+    var observations = hand?.observations || [];
+    if (!hand?.bountyPayout) return observations;
+    var ordinary = observations.findIndex(row => row.sequence === hand.bountyPayout.ordinarySequence);
+    return ordinary < 0 ? [] : observations.slice(0, ordinary + 1);
+  }
+
+  // A sparse pC record can contain only display-field removals. Even face-down
+  // card slots are a fresh deal signal when the packet actually supplies them.
+  function suppliedCardEvidence(cards) {
+    if (cards == null || cards === CLEANUP_SENTINEL) return false;
+    if (!isObject(cards)) return true;
+    return Object.entries(cards).some(([key,value]) => {
+      if (key === 'cards') return value != null && value !== CLEANUP_SENTINEL &&
+        !(Array.isArray(value) && value.length === 0);
+      return !['name1','name2','name1RH','name2RH','prob1'].includes(key) ||
+        (value != null && value !== CLEANUP_SENTINEL);
+    });
+  }
+
+  function outsiderActivity(state, patch, id) {
+    var wager = state.tB?.[id];
+    return state.cPI === id || state.pITT === id || (Array.isArray(state.cRPI) && state.cRPI.includes(id)) ||
+      (wager != null && wager !== 0 && wager !== CLEANUP_SENTINEL) ||
+      suppliedCardEvidence(patch.pC?.[id]);
+  }
+
+  function inactiveOutsiderFailure(before, patch, current, id) {
+    var player = current.players?.[id], oldStack = before.players?.[id]?.stack;
+    var newAction = ['fold','allIn'].includes(patch.pGS?.[id]) ||
+      (patch.pGS?.[id] === 'inGame' && before.pGS?.[id] !== 'inGame');
+    if (outsiderActivity(current,patch,id)) return suppliedCardEvidence(patch.pC?.[id]) ? 'outsider-supplied-cards' : 'outsider-hand-evidence';
+    if (newAction) return 'outsider-new-action';
+    // A positively deleted, unseated directory entry cannot supply a stack.
+    if (player === CLEANUP_SENTINEL && Array.isArray(current.seats) &&
+        current.seats.every(pair => Array.isArray(pair) && pair[1] !== id)) return null;
+    if (!player || chipUnits(oldStack) === null || chipUnits(player.stack) === null) return 'outsider-stack-unproven';
+    if (player.stack !== oldStack) return 'outsider-stack-changed';
+    var inactive = player.status === 'standingUp' || player.status === 'waitingNextGameToEnter' ||
+      (player.sUNH === true && current.dAC === false);
+    return inactive ? null : 'outsider-inactivity-unproven';
+  }
+
+  function verifiedPostedOpening(before, patch, current, failures) {
+    if (!before || !patch || !current) { if (failures) failures.push('predecessor'); return null; }
+    var valid = true;
+    function check(code, passed) {
+      if (!passed) { valid = false; if (failures && !failures.includes(code)) failures.push(code); }
+    }
+    // A null or absent ante carries no amount. The zero pool and unchanged
+    // per-seat stacks must still independently prove a zero-ante opening.
+    var ante = chipUnits(current.ante ?? 0);
+    var pool = chipUnits(current.pot);
+    var roster = Array.isArray(patch.iHPI) ? patch.iHPI : [];
+    var small = current.sBPI, big = current.bBPI;
+    check('ante-units', ante !== null);
+    check('supplied-pool', ante === 0n || (chipUnits(patch.pot) !== null && patch.pot > 0));
+    check('predecessor-clock', Number.isSafeInteger(before.now) && patch.pre === before.now);
+    check('advancing-clock', Number.isSafeInteger(patch.now) && patch.now > patch.pre);
+    check('explicit-preflop', Array.isArray(patch.gT) && patch.gT[0] === 1 && patch.gT[1] === 0);
+    check('distinct-hand', patch.hI && patch.hI !== before.hI && patch.hI === current.hI);
+    var waiting = before.gT?.[0] === 0 && before.gT[1] === 0 && Array.isArray(before.iHPI) && !before.iHPI.length;
+    var settled = before.gT?.[0] === 1 && before.gT[1] === 5 && isObject(before.gameResult) &&
+      Object.values(before.gameResult).some(result => result && numeric(result.gained) && result.gained > 0);
+    check('predecessor-phase', waiting || settled);
+    check('consecutive-deal', Number.isSafeInteger(patch.gN) && (waiting && before.gN === undefined && patch.gN === 1 ||
+      Number.isSafeInteger(before.gN) && patch.gN === before.gN + 1));
+    check('prior-pot-clear', before.pot === 0);
+    check('prior-wagers-clear', isObject(before.tB) && Object.values(before.tB).every(v => v === CLEANUP_SENTINEL || v === 0));
+    check('explicit-roster', Array.isArray(patch.iHPI) && roster.length >= 2);
+    check('pool-funding', ante !== null && pool !== null && pool === BigInt(roster.length) * ante);
+    check('holdem', current.gM === 'th');
+    check('single-board', current.isDoublingBoard !== true);
+    check('no-bomb-pot', current.executingBombPot !== true);
+    check('ordinary-small-blind', current.dSB !== true);
+    check('no-straddle', !current.lSPI || current.lSPI === CLEANUP_SENTINEL);
+    var bounty = bountyAmount(current.sevenDeuceBounty);
+    check('bounty-config', bounty !== null && (bounty === 0 || bounty === bountyAmount(before.sevenDeuceBounty)));
+    check('bounty-result-clear', bountyResultClear(current));
+    check('result-clear', !nonEmptyGameResult(current.gameResult));
+    check('blind-amounts', chipUnits(current.smallBlind) !== null && chipUnits(current.bigBlind) !== null &&
+      current.smallBlind > 0 && current.smallBlind < current.bigBlind);
+    check('supplied-small-post', isObject(patch.tB) && patch.tB[small] === current.smallBlind);
+    check('supplied-big-post', isObject(patch.tB) && patch.tB[big] === current.bigBlind);
+    check('opening-price', current.cHB === current.bigBlind);
+    check('opening-min-raise', current.mR === 2 * current.bigBlind);
+    check('no-round-actions', Array.isArray(current.cRPI) && !current.cRPI.length);
+    check('board-clear', isObject(current.oTC) && Array.isArray(current.oTC['1']) && !current.oTC['1'].length);
+    check('no-extra-board', isObject(current.oTC) && !hasExtraBoard(current.oTC));
+    check('only-live-blinds', isObject(current.tB) && Object.entries(current.tB).every(([id,v]) =>
+      id === small || id === big || v === CLEANUP_SENTINEL || v === 0));
+    var inactiveOutsiders = [];
+    check('outsider-status', isObject(current.pGS));
+    for (var outside of new Set([...Object.keys(current.pGS || {}), ...Object.keys(current.pC || {})])) {
+      if (roster.includes(outside)) continue;
+      var handStatus = ['inGame','allIn','fold'].includes(current.pGS?.[outside]);
+      if (!handStatus && !suppliedCardEvidence(current.pC?.[outside]) && !suppliedCardEvidence(patch.pC?.[outside])) continue;
+      var failure = inactiveOutsiderFailure(before, patch, current, outside);
+      if (failure) { check('outsider-status', false); check(failure, false); }
+      else inactiveOutsiders.push(outside);
+    }
+    var position = root.PokerPositionResolver.clockwiseDealtOrder({ dealtPlayerIds: roster, seats: current.seats,
+      buttonPlayerId: current.dealerID, smallBlindPlayerId: small, bigBlindPlayerId: big, deadButton: current.deadButton });
+    if (position.status !== 'supported') check(position.reason, false);
+    var clockwise = position.evidence.clockwiseDealtPlayerIds;
+    if (clockwise) {
+      var firstActor = clockwise[(clockwise.indexOf(big) + 1) % clockwise.length];
+      // Either explicit actor field can establish the first turn. Retained,
+      // conflicting actors cannot corroborate it.
+      check('actor-supplied', patch.cPI === firstActor || patch.pITT === firstActor);
+      check('actor-agreement', [current.cPI,current.pITT].every(id =>
+        id === undefined || id === null || id === CLEANUP_SENTINEL || id === firstActor) && currentActor(current) === firstActor);
+    }
+    for (var id of roster) {
+      var prior = chipUnits(before.players?.[id]?.stack), stack = chipUnits(current.players?.[id]?.stack);
+      check('dealt-status', current.pGS?.[id] === 'inGame');
+      check('prior-stack', prior !== null);
+      check('opening-stack', stack !== null);
+      check('full-stack', stack !== null && current.players[id].stack > current.bigBlind);
+      if (prior !== null && stack !== null && ante !== null) check('per-seat-debit', prior - stack === ante);
+    }
+    return valid ? { verified: true, handId: patch.hI, gameNumber: patch.gN, collected: current.pot,
+      clockwise: clockwise, clock: patch.now, bounty: bounty, inactiveOutsiders: inactiveOutsiders } : null;
+  }
+
+  // Each price increase returns the decision to the remaining live players.
+  // Checking only the actors who appeared loses a cold caller if their entire
+  // first turn is missing and their later call brings them to the same price.
+  function bettingRoundFailure(opening, first, observations, actions) {
+    var seats = opening.clockwise;
+    var live = new Set(seats), canAct = new Set(seats);
+    function after(id) {
+      var at = seats.indexOf(id) + 1;
+      return seats.slice(at).concat(seats.slice(0, at)).filter(player => canAct.has(player));
+    }
+    var rounds = ['preflop','flop','turn','river'];
+    var played = new Set(observations.map(o => phaseToStreet(o.currentState.gT)));
+    for (var street of rounds) {
+      if (!played.has(street)) {
+        if (live.size > 1 && canAct.size > 1 && played.has('terminal')) return 'street-missing';
+        continue;
+      }
+      var pending = after(street === 'preflop' ? first.bBPI : first.dealerID);
+      if (canAct.size <= 1) pending = [];
+      var price = street === 'preflop' ? first.bigBlind : 0;
+      var paid = street === 'preflop' ? new Map([[first.bBPI,first.bigBlind],[first.sBPI,first.smallBlind]]) : new Map();
+      for (var action of actions.filter(a => a.street === street && a.type !== 'post_blind')) {
+        if (live.size < 2) return 'action-after-foldout';
+        if (pending.shift() !== action.playerId) return 'unexpected-actor';
+        if (action.type === 'check' && (paid.get(action.playerId) || 0) !== price) return 'unmatched-check';
+        if (action.type === 'partial_call' && !action.isAllIn) return 'unproved-partial-call';
+        if (numeric(action.amountTo)) paid.set(action.playerId,action.amountTo);
+        if (action.type === 'fold') live.delete(action.playerId);
+        if (action.type === 'fold' || action.isAllIn) canAct.delete(action.playerId);
+        if (action.type === 'bet' || action.type === 'raise') {
+          price = action.amountTo;
+          pending = after(action.playerId).filter(player => player !== action.playerId);
+        }
+      }
+      var lonePlayerMatched = canAct.size === 1 && pending.length === 1 && (paid.get(pending[0]) || 0) >= price;
+      if (live.size > 1 && pending.length && !lonePlayerMatched) return 'outstanding-turn';
+    }
+    return null;
+  }
+
+  // Reconcile the actual gross awards with each player's opening stack.
+  // An unmatched top wager can return only to its owner on that street.
+  function postedSettlementFailure(first, terminal, actions) {
+    if (!terminal || phaseToStreet(terminal.gT) !== 'terminal') return 'terminal-phase';
+    if (terminal.pot !== 0) return 'terminal-pot';
+    if (!isObject(terminal.gameResult)) return 'terminal-result';
+    if (!isObject(terminal.players)) return 'terminal-players';
+    var roster = first.iHPI, spent = new Map(), refundable = new Map(), streets = new Map(), folded = new Set();
+    for (var action of actions) {
+      if (!roster.includes(action.playerId)) return 'non-roster-action';
+      if (action.type === 'fold') folded.add(action.playerId);
+      if (!numeric(action.amountBy)) continue;
+      var commitment = chipUnits(action.amountTo), previous = chipUnits(action.previousCommitment);
+      if (commitment === null || previous === null || commitment < previous) return 'commitment-units';
+      spent.set(action.playerId, (spent.get(action.playerId) || 0n) + commitment - previous);
+      if (!streets.has(action.street)) streets.set(action.street, new Map());
+      streets.get(action.street).set(action.playerId, commitment);
+    }
+    for (var commitments of streets.values()) {
+      var ordered = Array.from(commitments).sort((a,b) => a[1] < b[1] ? 1 : a[1] > b[1] ? -1 : 0);
+      var [player, high] = ordered[0], unmatched = high - (ordered[1] ? ordered[1][1] : 0n);
+      if (unmatched > 0n) refundable.set(player, (refundable.get(player) || 0n) + unmatched);
+    }
+    var awards = new Map();
+    for (var [id, result] of Object.entries(terminal.gameResult)) {
+      if (result === CLEANUP_SENTINEL) continue;
+      var award = chipUnits(result?.gained);
+      if (!roster.includes(id)) return 'non-roster-award';
+      if (award === null) return 'award-units';
+      if (award > 0n && folded.has(id)) return 'folded-winner';
+      awards.set(id, award);
+    }
+    var netChange = 0n;
+    for (var id of roster) {
+      var ending = chipUnits(terminal.players[id]?.stack), starting = chipUnits(first.players[id]?.stack);
+      if (ending === null || starting === null) return 'balance-units';
+      var change = ending - starting;
+      var returned = change + (spent.get(id) || 0n) - (awards.get(id) || 0n);
+      var overage = refundable.get(id) || 0n;
+      if (returned !== 0n && returned !== overage) return 'unexplained-return';
+      if (roster.length - folded.size > 1 && returned !== overage) return 'contested-refund';
+      netChange += change;
+    }
+    if (netChange !== chipUnits(first.pot)) return 'net-funding';
+    return Array.from(awards.values()).some(amount => amount > 0n) ? null : 'no-positive-award';
   }
 
   function pushBounded(array, value, limit) {
@@ -176,6 +478,17 @@
     hand.fallbackEvents = Array.isArray(hand.fallbackEvents) ? hand.fallbackEvents : [];
     hand.fallbackParticipants = Array.isArray(hand.fallbackParticipants) ? hand.fallbackParticipants : [];
     hand.historyComplete = hand.historyComplete === true;
+    if (hand.postedOpening) {
+      var proof = hand.postedOpening, first = hand.observations[0] && hand.observations[0].currentState;
+      var order = first && root.PokerPositionResolver.clockwiseDealtOrder({dealtPlayerIds:first.iHPI, seats:first.seats,
+        buttonPlayerId:first.dealerID, smallBlindPlayerId:first.sBPI, bigBlindPlayerId:first.bBPI, deadButton:first.deadButton});
+      if (!order || order.status !== 'supported' || proof.handId !== handId || first.hI !== handId ||
+          proof.gameNumber !== first.gN || proof.collected !== first.pot || !Number.isSafeInteger(proof.clock) ||
+          typeof proof.socket !== 'string' || JSON.stringify(proof.clockwise) !== JSON.stringify(order.evidence.clockwiseDealtPlayerIds)) {
+        delete hand.postedOpening;
+        hand.historyComplete = false;
+      }
+    }
     hand.recovered = hand.recovered === true;
     hand.observationLimitReached = hand.observationLimitReached === true;
     hand.exactRecoverySnapshotRestored = true;
@@ -214,6 +527,52 @@
     }
     var currentState = selectState(input.currentState);
     var previousState = input.sameHand === true || priorHandId === handId ? selectState(input.previousState) : null;
+    var source = input.currentState;
+    if (source.executingBombPot === true || source.isDoublingBoard === true || source.deadButton === true ||
+        source.dSB === true || source.lSPI && source.lSPI !== CLEANUP_SENTINEL) hand.unsupportedGameConfiguration = true;
+    if (!hand.observations.length && input.postedOpening && input.postedOpening.handId === handId && input.orderedSocket) {
+      hand.postedOpening = Object.assign({ socket: input.orderedSocket }, input.postedOpening);
+    }
+    var proof = hand.postedOpening;
+    var bounty = proof?.bounty || 0;
+    if (!hand.bountyConflict) {
+      var amount = bountyAmount(source.sevenDeuceBounty);
+      var bountyFailure = null;
+      if (amount === null) bountyFailure = 'bounty-config-unsupported';
+      else if (!proof && amount > 0) bountyFailure = 'bounty-opening-unproved';
+      else if (amount !== bounty) bountyFailure = 'bounty-config-drift';
+      else if (!bountyResultClear(source) || hand.bountyPayout ||
+          bounty > 0 && changedAfterPayout(previousState, currentState, proof.clockwise)) {
+        bountyFailure = bounty ? bountyPayoutFailure(hand,input.previousState,source,input.patch || {}) : 'bounty-result-without-config';
+      }
+      if (bountyFailure) {
+        hand.bountyConflict = true;
+        hand.bountyConflictReason = bountyFailure;
+      }
+    }
+    if (proof && hand.observations.length && (proof.collected > 0 || bounty > 0)) {
+      if (input.orderedSocket !== proof.socket || input.patch.pre !== proof.clock ||
+          source.hI !== handId || source.gN !== proof.gameNumber ||
+          source.isDoublingBoard === true || source.executingBombPot === true) hand.historyComplete = false;
+      proof.clock = input.patch.now;
+    }
+    if (hand.postedOpening) {
+      var certified = hand.postedOpening;
+      if (Array.isArray(currentState.iHPI) && currentState.iHPI.some(id => !certified.clockwise.includes(id))) hand.outsiderConflict = true;
+      if (certified.inactiveOutsiders?.some(id => outsiderActivity(input.currentState,input.patch,id) ||
+          (hand.observations.length && input.currentState.players?.[id]?.stack !== hand.observations[0].currentState.players?.[id]?.stack) ||
+          ['fold','allIn'].includes(input.patch.pGS?.[id]) ||
+          (input.patch.pGS?.[id] === 'inGame' && input.previousState?.pGS?.[id] !== 'inGame'))) hand.outsiderConflict = true;
+      // Deal-local card visibility for the semantic ledger. Preserve the actual
+      // merged source for transport and compare conflicts against the raw patch.
+      var priorCards = hand.observations.at(-1)?.currentState.pC;
+      if (previousState) previousState.pC = priorCards;
+      for (var [id,cardRow] of Object.entries(currentState.pC || {})) {
+        if (!certified.clockwise.includes(id)) delete currentState.pC[id];
+        else if (isObject(cardRow) && !Object.hasOwn(input.patch.pC?.[id] || {},'cards') &&
+            !Array.isArray(priorCards?.[id]?.cards)) delete cardRow.cards;
+      }
+    }
     state.observationSequence += 1;
     var sourceSequence = input.frameId === null || input.frameId === undefined ? state.observationSequence : input.frameId;
     hand.observations.push({
@@ -278,6 +637,15 @@
     };
   }
 
+  function settledFoldoutWinner(first, terminal) {
+    if (!Array.isArray(first?.iHPI) || phaseToStreet(terminal?.gT) !== 'terminal' || terminal.pot !== 0 ||
+        !isObject(terminal.tB) || Object.values(terminal.tB).some(value => value !== 0 && value !== CLEANUP_SENTINEL) ||
+        !isObject(terminal.gameResult) || currentActor(terminal)) return null;
+    var live = first.iHPI.filter(id => terminal.pGS?.[id] !== 'fold');
+    var awards = Object.entries(terminal.gameResult).filter(([,row]) => numeric(row?.gained) && row.gained > 0);
+    return live.length === 1 && awards.length === 1 && awards[0][0] === live[0] ? live[0] : null;
+  }
+
   function finalizationReadiness(state, handId) {
     if (!handId) return { ready: false, reason: 'hand identity is required' };
     handId = String(handId);
@@ -286,7 +654,25 @@
     }
     var hand = state.activeHands[handId];
     if (!hand) return { ready: false, handId: handId, reason: 'no live semantic observations exist for this hand' };
-    return Object.assign({ handId: handId, authoritativeHandId: hand.authoritativeHandId || null }, terminalReadinessForHand(hand));
+    var result = Object.assign({ handId: handId, authoritativeHandId: hand.authoritativeHandId || null }, terminalReadinessForHand(hand));
+    if (result.ready && hand.postedOpening?.bounty > 0 && !hand.bountyConflict && hand.historyComplete && !hand.outsiderConflict) {
+      result.ready = false;
+      result.awaitingBountyClose = true;
+      result.bountyFoldoutCandidate = !hand.bountyPayout && Boolean(settledFoldoutWinner(
+        hand.observations[0].currentState, hand.observations.at(-1).currentState));
+      result.reason = 'waiting for the next ordered deal to close the configured bounty interval';
+    }
+    return result;
+  }
+
+  // A side payment can follow the ordinary gameResult. Close the interval
+  // on the next consecutive deal, regardless of who won or revealed cards.
+  function closesBountyInterval(hand, previous, next, socket) {
+    var proof = hand?.postedOpening;
+    return proof?.bounty > 0 && hand.historyComplete && !hand.bountyConflict && bountyResultClear(next) &&
+      socket === proof.socket && previous?.hI === proof.handId && previous.gN === proof.gameNumber &&
+      previous.now === proof.clock && next.pre === proof.clock && next.gN === proof.gameNumber + 1 &&
+      terminalReadinessForHand(hand).ready;
   }
 
   function classifyRaise(actions, street) {
@@ -445,7 +831,7 @@
           Number(action.amountBy || 0) === eventAmount;
         return String(action.playerId) === String(event.playerId) &&
           action.street === event.street &&
-          action.type === event.action &&
+          (action.type === event.action || action.type === 'partial_call' && action.isAllIn && event.action === 'call') &&
           amountMatches;
       });
       if (duplicate) return;
@@ -598,7 +984,12 @@
   }
 
   function buildShowdown(observations, terminalState, terminalKnown, startState, actions, streets, historyComplete) {
-    var visibleParticipants = revealedParticipants(terminalState);
+    var foldedPlayerIds = new Set(actions.filter(function (action) { return action.type === 'fold'; }).map(function (action) { return action.playerId; }));
+    var dealtIds = Array.isArray(startState.iHPI) && startState.iHPI.length
+      ? startState.iHPI : Object.keys(startState.players || {});
+    var live = new Set((streets.flop?.entrants || dealtIds).filter(id => !foldedPlayerIds.has(id)));
+    // Cards shown after a foldout are a reveal, not a showdown.
+    var visibleParticipants = live.size >= 2 ? revealedParticipants(terminalState).filter(id => live.has(id)) : [];
     var terminalLiveEvidence = terminalLiveShowdownEvidence(streets, actions, terminalState, terminalKnown, historyComplete, visibleParticipants);
     var terminalLiveParticipants = terminalLiveEvidence ? terminalLiveEvidence.playerIds : [];
     var participants = Array.from(new Set(visibleParticipants.concat(terminalLiveParticipants)));
@@ -609,13 +1000,11 @@
     }) : null;
     var results = isObject(terminalState.gameResult) ? terminalState.gameResult : {};
     var awarded = Object.keys(results).filter(function (playerId) { return numeric(results[playerId] && results[playerId].gained) && results[playerId].gained > 0; });
-    var startingPlayerIds = Object.keys(startState && startState.players || {});
-    var foldedPlayerIds = new Set(actions.filter(function (action) { return action.type === 'fold'; }).map(function (action) { return action.playerId; }));
     var terminalFoldout = Boolean(
       terminalKnown &&
       historyComplete &&
       foldedPlayerIds.size > 0 &&
-      startingPlayerIds.filter(function (playerId) { return !foldedPlayerIds.has(playerId); }).length <= 1
+      live.size === 1 && awarded.length === 1 && live.has(awarded[0])
     );
     return {
       detected: participants.length ? true : terminalFoldout ? false : null,
@@ -781,50 +1170,145 @@
   // source actions, never fallback/recovered events as proof of missing actions.
   // Unknown coverage withholds the whole contribution, including all opportunity
   // reducers; it must not turn an absent voluntary action into a negative result.
-  function statisticalCoverage(state, handId) {
-    var hand=state.activeHands[String(handId)], obs=hand && hand.observations || [];
+  function statisticalCoverage(state, handId, stagedEvents, checks, bountyIntervalClosed, bountyFoldoutOnly) {
+    var hand=state.activeHands[String(handId)], obs=ordinaryObservations(hand);
+    if (hand?.bountyPayout && !obs.length) return { applicable:true, supported:false, reasons:['INCOMPLETE_RETAINED_HISTORY'] };
     var first=obs[0] && obs[0].currentState, reasons=[];
     function missing(reason) { if (!reasons.includes(reason)) reasons.push(reason); }
-    if (!first || !Object.prototype.hasOwnProperty.call(first,'hI') || !Array.isArray(first.gT) || !isObject(first.tB)) return { applicable:false, supported:true, reasons:[] };
+    if (!first || !Object.prototype.hasOwnProperty.call(first,'hI') || !Array.isArray(first.gT)) return { applicable:false, supported:true, reasons:[] };
+    // A mapped deal can be identified before any wager map arrives. Its absent
+    // or malformed map cannot exempt it from the opening-blind coverage check.
+    if (!isObject(first.tB)) {
+      var mappedDeal = typeof first.hI === 'string' && first.hI.length > 0 && first.hI !== CLEANUP_SENTINEL &&
+        Number.isSafeInteger(first.gN) && first.gN > 0 && first.gT[0] === 1;
+      return mappedDeal ? { applicable:true, supported:false, reasons:['UNPROVEN_FORCED_BET_BASELINE'] } :
+        { applicable:false, supported:true, reasons:[] };
+    }
     if (!hand.historyComplete || hand.observationLimitReached) missing('INCOMPLETE_RETAINED_HISTORY');
     // The existing source ledger identifies forced posts by sBPI/bBPI and the
     // initial wager map. Some supported frames omit the redundant blind config;
     // when supplied it must agree. Never accept prior voluntary wagers as blinds.
     var small=first.tB[first.sBPI], big=first.tB[first.bBPI];
-    if (phaseToStreet(first.gT)!=='preflop' || first.pot!==0 || !numeric(small) || small<=0 || !numeric(big) || big<small ||
-        first.smallBlind!==undefined && first.smallBlind!==small || first.bigBlind!==undefined && first.bigBlind!==big ||
-        Object.keys(first.tB).some(function(p){return p!==first.sBPI && p!==first.bBPI && numeric(first.tB[p]) && first.tB[p]>0;})) missing('UNPROVEN_FORCED_BET_BASELINE');
+    var opening = hand.postedOpening;
+    var fundedAnte = first.pot > 0 && opening && opening.handId === first.hI && opening.collected === first.pot;
+    // The zero-pot fallback can reach either finalizer without an opening
+    // certificate. Require the same roster for observed cards and actions.
+    var explicitRoster = obs[0].patch?.iHPI;
+    if (Array.isArray(explicitRoster) && explicitRoster.length >= 2 && obs.some(o => {
+      var patch = o.patch || {};
+      function outside(id) { return typeof id === 'string' && id && id !== CLEANUP_SENTINEL && !explicitRoster.includes(id); }
+      return Object.entries((opening ? patch : o.currentState)?.pC || {}).some(([id,cards]) => outside(id) && suppliedCardEvidence(cards)) ||
+        Object.entries(patch.pGS || {}).some(([id,status]) => outside(id) && ['fold','allIn'].includes(status)) ||
+        Object.entries(patch.tB || {}).some(([id,v]) => outside(id) && (v === 'check' || numeric(v) && v > 0)) ||
+        outside(patch.cPI) || outside(patch.pITT) || (Array.isArray(patch.cRPI) && patch.cRPI.some(outside));
+    })) {
+      missing('CONFLICTING_DEALT_PARTICIPATION');
+    }
+    if (hand.outsiderConflict) missing('CONFLICTING_DEALT_PARTICIPATION');
+    var configuredBounty = opening?.bounty > 0;
     var positions=new Map();obs.forEach(function(o,i){if(!positions.has(o.sourceSequence))positions.set(o.sourceSequence,i);});
     var actions=extractActions(obs,first,[]), actor=currentActor(first), activated=0, street=phaseToStreet(first.gT);
+    var terminal = obs[obs.length - 1].currentState;
+    // An independently observed foldout has no showdown population. Once the
+    // ordinary award and balances reconcile, a later side transfer cannot
+    // supply a betting decision or change any of the ten counters.
+    var winner = bountyFoldoutOnly && configuredBounty && !hand.bountyPayout &&
+      terminalReadinessForHand(hand).ready && settledFoldoutWinner(first,terminal);
+    var folds = winner && new Map(actions.filter(action => action.type === 'fold').map(action => [action.playerId, action.street]));
+    // Staged folds are needed for the basic BB-walk classification. A
+    // postflop foldout's membership comes from the complete semantic history.
+    var preflopFoldout = folds && Array.from(folds.values()).every(street => street === 'preflop');
+    var ordinaryFoldout = Boolean(folds && !folds.has(winner) && Array.isArray(stagedEvents) &&
+      first.iHPI.every(id => id === winner || folds.has(id) && (!preflopFoldout ||
+        stagedEvents.some(event => event.playerId === id && event.action === 'fold' && event.street === 'preflop'))));
+    if (hand.bountyConflict || !ordinaryFoldout && (bountyFoldoutOnly || configuredBounty && bountyIntervalClosed !== true)) {
+      missing('UNRESOLVED_BOUNTY_SETTLEMENT');
+      if (checks) checks.push(hand.bountyConflict ? hand.bountyConflictReason || 'bounty-state-changed' : 'bounty-interval-unclosed');
+    }
+    if (hand.unsupportedGameConfiguration || first.deadButton === true || hasExtraBoard(first.oTC) ||
+        phaseToStreet(first.gT)!=='preflop' ||
+        (first.pot!==0 && !fundedAnte) || !numeric(small) || small<=0 || !numeric(big) || big<small ||
+        first.smallBlind!==undefined && first.smallBlind!==small || first.bigBlind!==undefined && first.bigBlind!==big ||
+        Object.keys(first.tB).some(function(p){return p!==first.sBPI && p!==first.bBPI && numeric(first.tB[p]) && first.tB[p]>0;})) missing('UNPROVEN_FORCED_BET_BASELINE');
+    var turnFailure = opening && bettingRoundFailure(opening, first, obs, actions);
+    if (turnFailure) {
+      missing('UNOBSERVED_BETTING_TURN');
+      if (checks) checks.push(turnFailure);
+    }
+    if (opening && Array.isArray(stagedEvents)) {
+      // The basic VPIP, PFR and AF counters are written from staged events.
+      // A decision seen only in the richer ledger cannot fill those counters.
+      function voluntaryKeys(rows, typeField) {
+        return rows.flatMap(function (row) {
+          var type = row[typeField] === 'partial_call' ? 'call' : row[typeField];
+          return ['bet','raise','call'].includes(type) ? [JSON.stringify([row.playerId,row.street,type])] : [];
+        }).sort();
+      }
+      if (JSON.stringify(voluntaryKeys(actions,'type')) !== JSON.stringify(voluntaryKeys(stagedEvents,'action'))) {
+        missing('UNCONFIRMED_VOLUNTARY_EVENT');
+      }
+    }
+    var settlementFailure = (fundedAnte || configuredBounty) && postedSettlementFailure(first, terminal, actions);
+    if (settlementFailure) {
+      missing(fundedAnte ? 'UNRECONCILED_ANTE_SETTLEMENT' : 'UNRESOLVED_BOUNTY_SETTLEMENT');
+      if (checks) checks.push(settlementFailure);
+    }
     function alreadyClosed(player, at, snapshot) {
       return actions.some(function(a){return a.playerId===String(player) && positions.get(a.sourceSequence)<at &&
         (a.isAllIn===true && snapshot.pGS && snapshot.pGS[player]==='allIn' || a.type==='fold' && snapshot.pGS && snapshot.pGS[player]==='fold');});
+    }
+    var decisionGap = null;
+    function missingDecision(end, exit) {
+      missing('UNOBSERVED_'+String(street || 'UNKNOWN').toUpperCase()+'_DECISION');
+      if (checks && !decisionGap) {
+        var start = obs[activated].currentState;
+        decisionGap = {street:street, from:activated, to:end, exit:exit, actorField:start.pITT === actor ? 'pITT' : 'cPI'};
+      }
     }
     var total=numeric(first.pot)?first.pot:0;
     function bets(s) { return Object.keys(s && s.tB || {}).reduce(function(n,p){var v=s.tB[p];return n+(numeric(v)?v:0);},0); }
     total+=bets(first);
     for (var i=1;i<obs.length;i++) {
       var o=obs[i], before=obs[i-1].currentState || {}, after=o.currentState || {}, next=phaseToStreet(after.gT), nextActor=currentActor(after);
+      if (fundedAnte && next !== 'terminal' && (!numeric(after.pot) || after.pot < first.pot)) {
+        // A payout may clear the pool one update before the terminal marker.
+        // Only a phase-only confirmation may follow this fully reconciled payout.
+        var confirmation = (i === obs.length - 2 || opening.bounty > 0) && obs[i+1]?.patch;
+        var paidBeforeTerminal = after.pot === 0 && isObject(o.patch.gameResult) &&
+          Object.values(o.patch.gameResult).some(r => r && numeric(r.gained) && r.gained > 0) &&
+          confirmation && phaseToStreet(confirmation.gT) === 'terminal' &&
+          Object.keys(confirmation).every(key => key === 'gT');
+        if (!paidBeforeTerminal) missing('UNRECONCILED_ANTE_POT');
+      }
+      if (hasExtraBoard(after.oTC)) {
+        missing(fundedAnte ? 'UNSUPPORTED_ANTE_RUNOUT' : 'UNPROVEN_FORCED_BET_BASELINE');
+      }
       Object.keys(after.tB || {}).forEach(function(p){var a=after.tB[p],b=before.tB && before.tB[p];if(numeric(a))total+=Math.max(0,a-(numeric(b)?b:0));});
       // Collected chips cannot exceed observed commitments. Wager deletion alone
       // is not a refund; lower pools at settlement are not a financial accusation.
       if (next!=='terminal' && numeric(after.pot) && after.pot+bets(after)>total+1e-7) missing('UNOBSERVED_CHIP_CONTRIBUTIONS');
       if (actor && actor!=='<D>' && (next!==street || nextActor!==actor)) {
         var explained=actions.some(function(a){var at=positions.get(a.sourceSequence);return a.playerId===String(actor) && a.street===street && a.type!=='post_blind' && at>=activated && at<=i;});
-        if (!explained && !alreadyClosed(actor,activated,before)) missing('UNOBSERVED_'+String(street || 'UNKNOWN').toUpperCase()+'_DECISION');
+        if (!explained && !alreadyClosed(actor,activated,before)) missingDecision(i, next!==street ? 'street-change' : 'actor-change');
       }
       if (next!==street || nextActor!==actor) { actor=nextActor;activated=i;street=next; }
     }
-    if (actor && actor!=='<D>' && street!=='terminal' && !alreadyClosed(actor,activated,obs[obs.length-1].currentState) && !actions.some(function(a){return a.playerId===String(actor) && a.street===street && a.type!=='post_blind' && positions.get(a.sourceSequence)>=activated;})) missing('UNOBSERVED_'+String(street || 'UNKNOWN').toUpperCase()+'_DECISION');
-    return {applicable:true,supported:reasons.length===0,reasons:reasons};
+    if (actor && actor!=='<D>' && street!=='terminal' && !alreadyClosed(actor,activated,obs[obs.length-1].currentState) && !actions.some(function(a){return a.playerId===String(actor) && a.street===street && a.type!=='post_blind' && positions.get(a.sourceSequence)>=activated;})) missingDecision(obs.length-1,'end-of-history');
+    return {applicable:true,supported:reasons.length===0,reasons:reasons,decisionGap:decisionGap};
   }
 
   function buildRecord(hand, details) {
-    var observations = hand.observations.slice();
+    var observations = ordinaryObservations(hand).slice();
     var startObservation = observations[0] || null;
     var terminalObservation = observations[observations.length - 1] || null;
     var startState = startObservation && startObservation.currentState || {};
     var terminalState = terminalObservation && terminalObservation.currentState || startState;
+    if (hand.postedOpening) {
+      // Settlement, showdown and Career player rows describe this hand's
+      // certified participants. The source directory also contains spectators.
+      startState = Object.assign({},startState,{players:Object.fromEntries(hand.postedOpening.clockwise.map(id =>
+        [id,startState.players?.[id]]))});
+    }
     // PokerNow may split gameResult, terminal phase, and card-reveal evidence
     // across sparse patches. The hand is terminal when settlement was observed
     // for this exact active hand and remains present after the sparse merge; it
@@ -836,6 +1320,11 @@
     var streets = buildStreets(observations, actions, startState, terminalKnown);
     var showdown = buildShowdown(observations, terminalState, terminalKnown, startState, actions, streets, hand.historyComplete);
     var settlement = buildSettlement(startState, terminalObservation, actions, showdown, terminalKnown);
+    if (settlement.uncontested === false && hand.postedOpening?.collected === 0 && !hand.postedOpening.bounty &&
+        actions.some(action => action.type === 'partial_call') &&
+        postedSettlementFailure(startState,terminalState,actions) === 'contested-refund') {
+      settlement.contestedAwardsUncertain = true;
+    }
     var positionProvenance = root.PokerPositionResolver && root.PokerPositionResolver.resolve({
       dealtPlayerIds: startState.iHPI || [],
       seats: startState.seats || [],
@@ -1040,6 +1529,9 @@
     restoreActiveHandSnapshot: restoreActiveHandSnapshot,
     observe: observe,
     finalizationReadiness: finalizationReadiness,
+    verifiedPostedOpening: verifiedPostedOpening,
+    suppliedCardEvidence: suppliedCardEvidence,
+    closesBountyInterval: closesBountyInterval,
     statisticalCoverage: statisticalCoverage,
     finalize: finalize,
     discard: discard,

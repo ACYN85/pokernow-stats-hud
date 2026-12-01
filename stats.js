@@ -105,7 +105,7 @@
 
   function showdownContributionCounts(player) {
     player = player || {};
-    var sawFlop = player.sawFlopForWTSD === 1;
+    var sawFlop = player.sawFlopForWTSD === 1 && (player.wentToShowdown === 0 || player.wentToShowdown === 1);
     var reachedShowdown = sawFlop && player.wentToShowdown === 1;
     var wsdSupported = reachedShowdown && player.wonMoneyAtShowdownCandidateSupported === true &&
       (player.wonMoneyAtShowdownCandidate === 0 || player.wonMoneyAtShowdownCandidate === 1);
@@ -605,8 +605,8 @@
     }, { sawFlopForWTSD: 0, wentToShowdown: 0, showdownsForWSD: 0, wonMoneyAtShowdown: 0 });
   }
 
-  function detectBigBlindWalk(handEvents, playerName) {
-    var result = walkDetection.detectBigBlindWalk(handEvents, playerName);
+  function detectBigBlindWalk(handEvents, playerName, playerId) {
+    var result = walkDetection.detectBigBlindWalk(handEvents, playerName, playerId);
     if (typeof window !== 'undefined') {
       diagnosticConsole.log(result.isWalk ? '[HUD WALK] detected' : '[HUD WALK] rejected', result);
       if (result.isWalk) diagnosticConsole.log('[HUD STATS] VPIP opportunity excluded', result);
@@ -752,7 +752,7 @@
    * @param {string} playerName
    * @returns {PlayerStats}
    */
-  function computePlayerStats(events, playerName) {
+  function computePlayerStats(events, playerName, walkSource) {
     var playerEvents = events.filter(function (event) {
       return event.player === playerName;
     });
@@ -768,7 +768,7 @@
     var flopCBetOpportunityCounts = flopCBetCountsFromEvents(playerEvents);
     var showdownCounts = showdownCountsFromEvents(playerEvents);
     var eventsByHand = new Map();
-    events.forEach(function (event) {
+    (walkSource ? walkSource.events : events).forEach(function (event) {
       if (!eventsByHand.has(String(event.handId))) eventsByHand.set(String(event.handId), []);
       eventsByHand.get(String(event.handId)).push(event);
     });
@@ -804,7 +804,7 @@
 
     var walkHandIds = new Set();
     countedHandIds.forEach(function (handId) {
-      var result = detectBigBlindWalk(eventsByHand.get(String(handId)) || [], playerName);
+      var result = detectBigBlindWalk(eventsByHand.get(String(handId)) || [], walkSource ? walkSource.name : playerName, walkSource?.id);
       if (result.isWalk) walkHandIds.add(String(handId));
     });
     var opportunities = countedHandIds.size - walkHandIds.size;
@@ -870,16 +870,29 @@
     var displayName = String(playerName === null || playerName === undefined ? '' : playerName);
     if (!stableId) return computePlayerStats(events || [], displayName);
     var sentinel = '__PNHUD_STABLE_PLAYER__' + stableId;
-    var isolated = (events || []).map(function (event) {
+    var otherOwnerHands = new Set();
+    var legacyRows = [];
+    var isolated = (events || []).map(function (event, index) {
       if (!event || typeof event !== 'object') return event;
       var eventId = event.playerId === null || event.playerId === undefined ? '' : String(event.playerId);
-      if (eventId === stableId || (!eventId && event.player === displayName)) {
+      if (eventId === stableId) {
         return Object.assign({}, event, { player: sentinel });
+      }
+      if (event.player === displayName) {
+        if (eventId) otherOwnerHands.add(String(event.handId));
+        else legacyRows.push(index);
       }
       if (event.player === sentinel) return Object.assign({}, event, { player: sentinel + ':other' });
       return event;
     });
-    var stats = computePlayerStats(isolated, sentinel);
+    // A name-only row cannot be assigned to this account when this hand
+    // explicitly records another player using the same name.
+    legacyRows.forEach(function (index) {
+      if (!otherOwnerHands.has(String(events[index].handId))) {
+        isolated[index] = Object.assign({}, events[index], { player: sentinel });
+      }
+    });
+    var stats = computePlayerStats(isolated, sentinel, { events:events || [], name:displayName, id:stableId });
     stats.player = displayName;
     stats.playerId = stableId;
     return stats;
@@ -942,17 +955,23 @@
         completedRevision = Math.max(completedRevision, item.revision);
         record({ type: error ? 'failed' : 'completed', revision: item.revision, error: error ? String(error.message || error) : null });
         var callbacks = item.callbacks.slice();
+        // A completion consumer can enqueue a new checkpoint. Keep the writer
+        // occupied until all consumers return so it coalesces behind older work.
+        var callbackFailure;
+        callbacks.forEach(function (callback) {
+          try { callback(error || null); } catch (failure) { callbackFailure ||= { failure: failure }; }
+        });
         inFlight = null;
-        callbacks.forEach(function (callback) { callback(error || null); });
         if (pending) {
           var next = pending;
           pending = null;
           start(next);
         }
+        if (callbackFailure) throw callbackFailure.failure;
       }
       try {
         if (options.admit) write(cloneJsonSafe(item.payload), item.revision, complete, item.evidence || null);
-        else write(cloneJsonSafe(item.payload), item.revision, complete);
+        else write(options.dispatchSnapshot ? options.dispatchSnapshot(item.payload) : cloneJsonSafe(item.payload), item.revision, complete);
       } catch (error) {
         // A synchronous dispatch failure has the same failed completion boundary
         // as an asynchronous storage error. Do not leave the queue in flight or
@@ -1006,7 +1025,7 @@
       }
       var item = {
         revision: ++nextRevision,
-        payload: cloneJsonSafe(payload || {}),
+        payload: options.captureSnapshot ? options.captureSnapshot(payload || {}) : cloneJsonSafe(payload || {}),
         callbacks: typeof callback === 'function' ? [callback] : []
       };
       if (!inFlight) start(item);

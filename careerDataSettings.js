@@ -16,7 +16,7 @@
   function fileName(value) { return String(value || '').split(/[\\/]/).pop() || 'Selected Career file'; }
   function portableFormat(value) { return value === 'gzip' ? 'Gzip-compressed Backup v1 JSON' : 'Backup v1 JSON'; }
   function health(info, error) {
-    if (error) return { key: 'attention', label: 'Attention needed', description: 'Career database requires attention. Open diagnostics for details.' };
+    if (error) return { key: 'attention', label: 'Attention needed', description: 'Career data needs attention. Check the counts and warnings here, or open Diagnostics for details.' };
     var ready = Boolean(info && info.ready === true);
     var backend = info && (info.backend === 'extension-service-worker-indexeddb' || info.backend === 'indexeddb');
     var schema = info && info.storageSchemaVersion === 2;
@@ -24,7 +24,7 @@
     var clean = info && Number(info.quarantinedHandCount || 0) === 0 && Number(info.retainedOutboxConflictCount || 0) === 0;
     return ready && backend && schema && migrated && clean
       ? { key: 'healthy', label: 'Healthy', description: 'Career database is ready.' }
-      : { key: 'attention', label: 'Attention needed', description: 'Career database requires attention. Open diagnostics for details.' };
+      : { key: 'attention', label: 'Attention needed', description: 'Career data needs attention. Review the warning below or open Diagnostics for details.' };
   }
   function row(label, value) { return '<div><dt>' + escapeHtml(label) + '</dt><dd>' + escapeHtml(value) + '</dd></div>'; }
   function restorePreviewHtml(preview) {
@@ -110,11 +110,13 @@
     var removalFlowActive = Boolean(state.removalFlowActive || state.removalPreview);
     var transferFlowActive = state.activeFlow === 'transfer' || Boolean(state.importPreview);
     var recoveryFlowActive = state.activeFlow === 'recovery' || Boolean(state.preview);
-    return '<div class="pnhud-career-data-card"><div class="pnhud-career-data-health pnhud-career-data-health-' + status.key + '"><strong>' + escapeHtml(status.label) + '</strong><span>' + escapeHtml(status.description) + '</span></div>' +
+    return '<details class="pnhud-career-data-group"><summary>Backup coverage details</summary><p><strong>Career-only includes:</strong> Saved Career hand records and historical Session references; these do not restore a live Session.</p><p><strong>Career-only excludes:</strong> Linked accounts, assigned names, player notes, current live Session state, global Settings and preferences.</p><p>No option is a complete-extension backup. Diagnostic and capture exports are troubleshooting files, not recovery backups.</p></details>' +
+      '<div class="pnhud-career-data-card"><div class="pnhud-career-data-health pnhud-career-data-health-' + status.key + '"><strong>' + escapeHtml(status.label) + '</strong><span>' + escapeHtml(status.description) + '</span></div>' +
       '<dl class="pnhud-career-data-grid">' +
       row('Career tracking', ready ? 'Active' : 'Unavailable') +
       row('Tracking since', dateText(info && info.careerTrackingStartedAt)) +
       row('Players tracked', Number(info && info.playerCount || 0)) +
+      '</dl><details class="pnhud-career-storage-details"><summary>Technical storage details</summary><dl class="pnhud-career-data-grid">' +
       row('Career hand records', Number(info && info.physicalRecordCount || 0)) +
       row('Active logical hands', Number(info && info.activeRecordCount || 0)) +
       row('Estimated decoded JSON size', info && info.backupSizePolicy ? formatBytes(info.backupSizePolicy.estimatedBytes) : 'Not available') +
@@ -125,13 +127,14 @@
       row('Storage schema', info && info.storageSchemaVersion ? 'v' + info.storageSchemaVersion : 'Unknown') +
       row('Backup format', 'v1 / v2') +
       row('Last accepted hand', dateText(info && info.latestAcceptedAt)) +
-      row('Quarantined hands', Number(info && info.quarantinedHandCount || 0)) + row('Retained pending conflicts',Number(info && info.retainedOutboxConflictCount || 0)) + '</dl>' +
+      '</dl></details><dl class="pnhud-career-data-grid">' + row('Quarantined hands', Number(info && info.quarantinedHandCount || 0)) + row('Retained pending conflicts',Number(info && info.retainedOutboxConflictCount || 0)) + '</dl>' +
+      (state.summaryError ? '<p class="pnhud-career-warning" role="status">Could not read current Career status. Details: ' + escapeHtml(state.summaryError) + '</p>' : '') +
       (Number(info && info.retainedOutboxConflictCount || 0)>0?'<p class="pnhud-career-warning" role="status">Some earlier pending hand records conflict with saved Career history. Both originals are retained for explicit review; they were not merged or deleted. Other saved history and new valid hands remain available. Backup and replacement stay blocked while these conflicts are unresolved, so no complete backup silently omits them.</p>':'')+'</div>' +
+      '<section class="pnhud-career-data-group"><h3>Career-only Backup</h3><p>Save Career stats without account links or assigned names.</p><p class="pnhud-settings-help">Excludes notes, global Settings and the currently active live Session.</p><details><summary>Backup limits and replacement safety</summary><p>Export, Replace, and Merge are certified for up to 150,000 physical records. Each opens a separate transfer page; keep it open until completion. Use a NEW backup filename: interrupted overwrite can destroy existing content, and incomplete files are invalid. Replace replaces Career and resets the selected Session; Merge combines compatible histories, preserves Session, and rejects conflicts instead of overwriting them.</p></details><p>Choose an action:</p><div class="pnhud-career-data-actions"><button type="button" data-career-backup-v2="export"' + (!ready || state.busy ? ' disabled' : '') + '>Export Career-only Backup</button><button type="button" data-career-backup-v2="import"' + (!ready || state.busy ? ' disabled' : '') + '>Restore or Merge Career-only Backup</button></div></section>' +
       '<section class="pnhud-career-data-group"><h3>Session</h3><p>Clear this room\'s retained Session statistics, lifecycle state, and manual seat positions. Career history, notes, tracked-player metadata, and HUD settings are kept.</p><div class="pnhud-career-data-actions"><button type="button" class="pnhud-data-reset-session"' + (state.busy ? ' disabled' : '') + '>Reset Session</button></div></section>' +
       '<section class="pnhud-career-data-group"><h3>Career</h3><p>Remove exact Career logical hands proven to belong to the currently retained Session, for every participant, then reset Session.</p><div class="pnhud-career-data-actions"><button type="button" class="pnhud-career-remove-session pnhud-destructive"' + (!ready || state.busy || !sessionHandCount ? ' disabled' : '') + '>Remove Current Session from Career &amp; Reset</button></div>' + (removalFlowActive ? flowMessage(state, 'removal') + removalPreviewHtml(state.removalPreview) : '') + '</section>' +
-      '<section class="pnhud-career-data-group"><h3>Backup v2 — large history</h3><p>Export, Replace, and Merge are certified for up to 150,000 physical records. Each opens a separate transfer page; keep it open until completion. Use a NEW backup filename: interrupted overwrite can destroy existing content, and incomplete files are invalid. Replace replaces Career and resets the selected Session; Merge combines compatible histories, preserves Session, and rejects conflicts instead of overwriting them.</p><div class="pnhud-career-data-actions"><button type="button" data-career-backup-v2="export"' + (!ready || state.busy ? ' disabled' : '') + '>Export Backup v2</button><button type="button" data-career-backup-v2="import"' + (!ready || state.busy ? ' disabled' : '') + '>Restore or Merge Backup v2</button></div></section>' +
-      '<section class="pnhud-career-data-group"><h3>Transfer</h3><p>Move or combine small Career histories within the existing Backup v1 limits. Exports use compact gzip; existing Backup v1 JSON remains supported. Session data is not included.</p><div class="pnhud-career-data-actions"><button type="button" class="pnhud-career-export"' + (!ready || state.busy ? ' disabled' : '') + '>Export Career Data</button><button type="button" class="pnhud-career-import-select"' + (!ready || state.busy ? ' disabled' : '') + '>Import Career Data</button><input class="pnhud-career-import-file-input pnhud-visually-hidden" type="file" accept="application/gzip,application/json,.gz,.json,.json.gz" aria-label="Select compressed or JSON Career data file to merge"></div>' + (transferFlowActive ? flowMessage(state, 'transfer') + importPreviewHtml(state.importPreview) : '') + '</section>' +
-      '<section class="pnhud-career-data-group"><h3>Advanced Recovery</h3><p>Replace current Career history with a previously exported compressed or JSON snapshot. After a successful replacement, the current Session is reset.</p><div class="pnhud-career-data-actions"><button type="button" class="pnhud-career-restore-select"' + (!ready || state.busy ? ' disabled' : '') + '>Restore Career Backup (Replace)</button><input class="pnhud-career-restore-file-input pnhud-visually-hidden" type="file" accept="application/gzip,application/json,.gz,.json,.json.gz" aria-label="Select compressed or JSON Career backup file to replace current history"></div>' + (recoveryFlowActive ? flowMessage(state, 'recovery') + restorePreviewHtml(state.preview) : '') + '</section>' +
+      (transferFlowActive ? flowMessage(state, 'transfer') + importPreviewHtml(state.importPreview) : '') +
+      (recoveryFlowActive ? flowMessage(state, 'recovery') + restorePreviewHtml(state.preview) : '') +
       (!removalFlowActive && !transferFlowActive && !recoveryFlowActive ? messageHtml(state) : '');
   }
   function exportFileName(date) {
@@ -149,10 +152,10 @@
     if (/Session removal|hand provenance|ambiguous/i.test(text)) return text || 'Current Session cannot be matched to Career safely.';
     if (/changed|current digest|candidate-and-current/i.test(text)) return 'Career history changed since this file was previewed. Please preview the action again.';
     if (/cannot be merged safely|conflicts with the current authoritative/i.test(text)) return 'This Career data conflicts with current history and cannot be merged safely. Nothing was changed.';
-    if (/unsupported.*version/i.test(text)) return 'Unsupported backup version.';
-    if (/digest|integrity/i.test(text)) return 'Backup integrity check failed.';
-    if (/JSON|backup|record|schema|fingerprint|namespace|semantic|supersession|player/i.test(text)) return 'Invalid career backup.';
-    return 'Career data operation failed.';
+    if (/unsupported.*version/i.test(text)) return 'Unsupported backup version. This legacy import accepts Backup v1; use the separate Backup v2 or Person + Career page for those files. Details: ' + text.slice(0, 400);
+    if (/digest|integrity/i.test(text)) return 'Backup integrity check failed. Use an intact completed backup; do not edit the file to bypass validation. Details: ' + text.slice(0, 400);
+    if (/JSON|backup|record|schema|fingerprint|namespace|semantic|supersession|player/i.test(text)) return 'Invalid career backup. Use the matching import page and a completed, unedited file. Details: ' + text.slice(0, 400);
+    return 'Career data operation failed. Read the reported outcome before retrying; no automatic repair was performed. Details: ' + text.slice(0, 400);
   }
 
   function formatBytes(value) {

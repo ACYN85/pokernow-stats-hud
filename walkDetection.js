@@ -34,25 +34,64 @@
     });
   }
 
-  function detectBigBlindWalk(handEvents, playerName) {
-    var bigBlind = handEvents.find(function (event) { return event.player === playerName && event.action === 'blind' && event.blindType === 'big'; });
+  function detectBigBlindWalk(handEvents, playerName, playerId) {
+    var bigBlind = handEvents.find(function (event) {
+      if (event.action !== 'blind' || event.blindType !== 'big') return false;
+      return validPlayerId(playerId) && validPlayerId(event.playerId)
+        ? String(event.playerId) === String(playerId) : event.player === playerName;
+    });
     if (!bigBlind) return { applicable: false, isWalk: false, reason: 'player is not the verified big blind' };
+    var nameIds = new Map();
+    var identifiedRoster = false;
+    if (handEvents.some(event => !validPlayerId(event.playerId))) {
+      var ids = new Set(handEvents.filter(event => validPlayerId(event.playerId)).map(event => String(event.playerId)));
+      // Only a complete, explicitly identified roster can bind a name-only
+      // fold to a blind post. A second owner of the name leaves it ambiguous.
+      identifiedRoster = ids.size >= 2 && handEvents.every(event => event.playersDealtCount === ids.size &&
+        event.playersDealtCountVersion === 1 && event.playersDealtCountSource === 'finalized-hand-participants');
+      for (var event of handEvents) {
+        if (!validPlayerId(event.playerId)) continue;
+        var id = String(event.playerId);
+        if (!nameIds.has(event.player)) nameIds.set(event.player,id);
+        else if (nameIds.get(event.player) !== id) nameIds.set(event.player,null);
+      }
+    }
+    function resolvedId(event) {
+      return validPlayerId(event.playerId) ? String(event.playerId) : identifiedRoster && nameIds.get(event.player);
+    }
+    var blindId = resolvedId(bigBlind);
+    if (validPlayerId(playerId) && !validPlayerId(bigBlind.playerId) && nameIds.has(bigBlind.player) &&
+        nameIds.get(bigBlind.player) !== String(playerId)) return { applicable:false, isWalk:false, reason:'big blind identity is ambiguous or belongs to a different player' };
+    function isBigBlind(event) {
+      var id = resolvedId(event);
+      return blindId && id ? id === blindId : event.player === bigBlind.player;
+    }
+    function participantKey(event) {
+      var id = resolvedId(event);
+      return id ? 'id:' + id : 'name:' + event.player;
+    }
+    var opponents = new Map();
+    var foldedKeys = new Set();
+    handEvents.forEach(function (event) {
+      if (isBigBlind(event) || !event.player) return;
+      var key = participantKey(event);
+      opponents.set(key,event.player);
+      if (event.street === 'preflop' && event.action === 'fold') foldedKeys.add(key);
+    });
     var participants = Array.from(new Set(handEvents.map(function (event) { return event.player; }).filter(Boolean)));
-    var otherPlayers = participants.filter(function (player) { return player !== playerName; });
     var bigBlindDecisions = handEvents.filter(function (event) {
-      return event.player === playerName && event.street === 'preflop' && event.action !== 'blind' && event.action !== 'dealt';
+      return isBigBlind(event) && event.street === 'preflop' && event.action !== 'blind' && event.action !== 'dealt';
     });
-    var folds = otherPlayers.filter(function (player) {
-      return handEvents.some(function (event) { return event.player === player && event.street === 'preflop' && event.action === 'fold'; });
-    });
+    var folds = Array.from(foldedKeys, key => opponents.get(key));
     var otherVoluntaryActions = handEvents.filter(function (event) {
-      return event.player !== playerName && event.street === 'preflop' && (event.action === 'call' || event.action === 'bet' || event.action === 'raise' || event.action === 'check');
+      return !isBigBlind(event) && event.street === 'preflop' && (event.action === 'call' || event.action === 'bet' || event.action === 'raise' || event.action === 'check');
     });
     var postflopActions = handEvents.filter(function (event) { return event.street !== 'preflop' && event.action !== 'dealt'; });
     var reason = null;
-    if (!otherPlayers.length) reason = 'no other eligible participant was recorded';
+    if (handEvents.some(event => !validPlayerId(event.playerId) && nameIds.get(event.player) === null)) reason = 'name-only event has multiple possible players';
+    else if (!opponents.size) reason = 'no other eligible participant was recorded';
     else if (bigBlindDecisions.length) reason = 'big blind received a decision and acted: ' + bigBlindDecisions.map(function (event) { return event.action; }).join(', ');
-    else if (folds.length !== otherPlayers.length) reason = 'not every other eligible player folded';
+    else if (folds.length !== opponents.size) reason = 'not every other eligible player folded';
     else if (otherVoluntaryActions.length) reason = 'another player made a voluntary preflop action before folding';
     else if (postflopActions.length) reason = 'the hand continued beyond preflop';
     return {

@@ -5,8 +5,8 @@
   var VERSION = 1;
   var DEFAULTS = Object.freeze({ version: VERSION, x: null, y: null, locked: false });
   var VIEWPORT_GAP = 8;
-  var DEFAULT_TOP = 18;
-  var DEFAULT_RIGHT = 18;
+  var DEFAULT_TOP = 10;
+  var DEFAULT_RIGHT = 10;
 
   function finite(value) {
     return typeof value === 'number' && Number.isFinite(value);
@@ -20,7 +20,7 @@
         version: VERSION,
         x: coordinatesValid ? stored.x : null,
         y: coordinatesValid ? stored.y : null,
-        locked: validObject ? (typeof stored.locked === 'boolean' ? stored.locked : true) : false
+        locked: validObject && stored.locked === true
       },
       defaultUsed: !validObject,
       coordinatesValid: coordinatesValid

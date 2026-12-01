@@ -15,7 +15,10 @@
     if (![previousCommitment, currentCommitment, previousHighestBet].every(finiteNumber)) return { accepted: false, action: null, reason: 'missing numeric commitment or highest-bet state' };
     var addedAmount = currentCommitment - previousCommitment;
     if (addedAmount <= 0) return { accepted: false, action: null, reason: 'street commitment did not increase' };
-    if (currentCommitment < previousHighestBet) return { accepted: false, action: null, reason: 'commitment remains below the outstanding highest bet' };
+    if (currentCommitment < previousHighestBet) {
+      if (input.cappedAllIn === true) return { accepted: true, action: 'call', amount: addedAmount, addedAmount: addedAmount, amountIsTotalTo: false, reason: 'acting player committed their remaining stack facing a larger wager' };
+      return { accepted: false, action: null, reason: 'commitment remains below the outstanding highest bet' };
+    }
     if (previousHighestBet === 0) return { accepted: true, action: 'bet', amount: currentCommitment, addedAmount: addedAmount, amountIsTotalTo: true, reason: 'street commitment rose above zero while the previous highest bet was zero' };
     if (currentCommitment === previousHighestBet) return { accepted: true, action: 'call', amount: addedAmount, addedAmount: addedAmount, amountIsTotalTo: false, reason: 'street commitment increased to exactly match the previous highest bet' };
     return { accepted: true, action: 'raise', amount: currentCommitment, addedAmount: addedAmount, amountIsTotalTo: true, reason: 'street commitment rose above the previous highest bet; amount is raise-to total' };
@@ -171,7 +174,8 @@
         return;
       }
 
-      var classification = classifyCommitmentTransition({ previousCommitment: playerCommitment, currentCommitment: currentValue, previousHighestBet: previousHighest });
+      var classification = classifyCommitmentTransition({ previousCommitment: playerCommitment, currentCommitment: currentValue,
+        previousHighestBet: previousHighest, cappedAllIn: patch.cappedCallActor === playerId });
       if (!classification.accepted) {
         candidate({ playerId: String(playerId), action: classification.action, amount: classification.amount || 0, accepted: false, reason: classification.reason });
         gates.push({ playerId: String(playerId), previousTb: previousValue, currentTb: currentValue, branch: 'numeric-transition-rejected', candidateCreated: true, voluntaryTransition: true, reason: classification.reason });

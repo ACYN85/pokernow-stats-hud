@@ -2,6 +2,8 @@
 (function (root) {
   'use strict';
 
+  // A quiet game can still receive Engine.IO heartbeats on its source socket.
+  var TRANSPORT_FRESHNESS_MS = 60000;
   var BREAK_STATUS = /waiting|stopped|break|need.*player|not.*enough/i;
   var PAUSED_STATUS = /paused/i;
   var ACTIVE_STATUS = /inprogress|in_progress|running|active|playing/i;
@@ -40,11 +42,14 @@
       gameStatePatchesMerged: 0,
       freshLiveActivityObserved: false,
       lastFreshGameStateAt: null,
+      lastSourceTransportAt: null,
       freshMergedStateAt: null,
       activeHandPresent: false,
       initializedWhileWaiting: false,
       resumedAfterWaiting: false,
       transportDisconnected: false,
+      sourceUnverified: false,
+      currentPauseObserved: false,
       duplicateStatusListenerPreventions: 0,
       transitionCount: 0
     };
@@ -78,11 +83,16 @@
     var authoritativePauseState = normalizeText(input.authoritativePauseState !== undefined ? input.authoritativePauseState : state.authoritativePauseState);
     var authoritativelyPaused = authoritativePauseState === 'paused';
 
-    // Presentation precedence is fixed: disconnected, connecting, waiting/break,
-    // authoritative pause, then verified live. This selector is read-only and must
-    // never create lifecycle, hand, epoch, or statistics transitions.
-    if (disconnected || (hookStatusObserved && !hookInstalled)) return { status: 'disconnected', reason: disconnected ? 'socket-disconnected' : 'socket-hook-unavailable', precedenceBranch: 'socket-unavailable' };
-    if (!hookInstalled || !socketConnected || !freshGameState) return { status: 'initializing', reason: 'socket-connecting-or-awaiting-current-game-state', precedenceBranch: 'awaiting-authoritative-state' };
+    // This read-only selector separates transport, source integrity and game state.
+    if (disconnected) return { status: 'disconnected', reason: 'socket-disconnected', precedenceBranch: 'socket-unavailable' };
+    if (hookStatusObserved && !hookInstalled) return { status: 'connection-unknown', reason: 'socket-hook-unavailable', precedenceBranch: 'socket-unavailable' };
+    if (state.sourceUnverified) return { status: 'unverified', reason: 'awaiting-replacement-baseline', precedenceBranch: 'unverified-source' };
+    if (hookInstalled && state.currentPauseObserved && (authoritativelyPaused || locallyPaused)) {
+      return { status: 'live-socket', reason: 'current-authoritative-pause', precedenceBranch: 'verified-pause' };
+    }
+    if (!hookInstalled || !socketConnected || !freshGameState) {
+      return { status: state.freshMergedStateAt !== null && socketConnected ? 'reconnecting' : 'initializing', reason: 'socket-awaiting-current-game-state', precedenceBranch: 'awaiting-authoritative-state' };
+    }
     if (explicitlyWaiting || lifecycleWaiting) return { status: 'waiting', reason: state.displayedStatus === 'live' || state.displayedStatus === 'live-socket' ? 'table-entered-game-break' : 'bootstrap-waiting', precedenceBranch: 'full-break-stopped-or-waiting' };
     if (locallyPaused || explicitlyPaused || authoritativelyPaused) {
       return {
@@ -94,6 +104,9 @@
       };
     }
     if (tableActive) {
+      if (state.lastSourceTransportAt === null || input.timestamp - state.lastSourceTransportAt >= TRANSPORT_FRESHNESS_MS) {
+        return { status: 'connection-unknown', reason: 'source-transport-evidence-expired', precedenceBranch: 'uncertain-transport' };
+      }
       var resumed = state.displayedStatus === 'waiting' || state.initializedWhileWaiting;
       return { status: 'live', reason: resumed ? 'table-resumed' : (state.displayedStatus === 'initializing' ? 'bootstrap-active' : 'fresh-active-game-state'), precedenceBranch: 'verified-active-game' };
     }
@@ -104,7 +117,10 @@
     if (status === 'live') return { label: 'Live', note: 'PokerNow game is actively running.' };
     if (status === 'live-socket') return { label: 'Paused', note: 'PokerNow game is paused.' };
     if (status === 'waiting') return { label: 'Waiting', note: 'PokerNow connected · waiting for the game to resume' };
-    if (status === 'disconnected') return { label: 'Disconnected', note: 'PokerNow socket unavailable' };
+    if (status === 'unverified') return { label: 'Source unverified', note: 'Waiting for verified PokerNow state' };
+    if (status === 'disconnected') return { label: 'Disconnected', note: 'PokerNow connection closed' };
+    if (status === 'reconnecting') return { label: 'Reconnecting\u2026', note: 'Waiting for current PokerNow state' };
+    if (status === 'connection-unknown') return { label: 'Connection unknown', note: 'Waiting for PokerNow connection activity' };
     return { label: 'Connecting\u2026', note: 'Connecting to the PokerNow game state' };
   }
 
@@ -133,13 +149,17 @@
     if (input.packetsDecoded !== undefined) state.packetsDecoded = Number(input.packetsDecoded || 0);
     if (input.gameStatePatchesMerged !== undefined) state.gameStatePatchesMerged = Number(input.gameStatePatchesMerged || 0);
     if (input.activeHandPresent !== undefined) state.activeHandPresent = Boolean(input.activeHandPresent);
+    if (input.sourceUnverified !== undefined) state.sourceUnverified = Boolean(input.sourceUnverified);
+    if (input.currentPauseObserved !== undefined) state.currentPauseObserved = Boolean(input.currentPauseObserved);
     if (input.transportDisconnected !== undefined) {
       state.transportDisconnected = Boolean(input.transportDisconnected);
       state.transportConnected = !state.transportDisconnected;
-      if (state.transportDisconnected) {
-        state.freshLiveActivityObserved = false;
-        state.lastFreshGameStateAt = null;
-      }
+    }
+    if (input.transportDisconnected === true || input.resetSourceFreshness) {
+      state.freshLiveActivityObserved = false;
+      state.lastFreshGameStateAt = null;
+      state.lastSourceTransportAt = null;
+      state.currentPauseObserved = false;
     }
     if (input.freshGameState === true) {
       state.transportConnected = true;
@@ -148,7 +168,11 @@
       state.freshMergedStateAt = timestamp;
     }
 
-    var result = derive(state, input);
+    if (!state.transportDisconnected && (input.freshGameState === true || input.sourceTransportObserved === true)) {
+      state.lastSourceTransportAt = timestamp;
+    }
+
+    var result = derive(state, Object.assign({}, input, { timestamp: timestamp }));
     var changed = result.status !== state.displayedStatus;
     if (changed) {
       var previous = state.displayedStatus;
@@ -182,6 +206,7 @@
   }
 
   var api = Object.freeze({
+    TRANSPORT_FRESHNESS_MS: TRANSPORT_FRESHNESS_MS,
     createState: createState,
     derive: derive,
     presentation: presentation,

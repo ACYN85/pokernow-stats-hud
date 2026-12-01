@@ -68,11 +68,23 @@
           return {status:kind==='fixture'?'FIXTURE_VALIDATED':'NATIVE_FENCE_VALIDATED',issuedAt:fence.certificate.issuedAt,expiresAt:fence.expiresAt,fence:fence,history:h,cards:[]};
         }
         var player=result.statistics.player;
-        return {status:kind==='fixture'?'FIXTURE_VALIDATED':'NATIVE_FENCE_VALIDATED',reason:'',selection:selection||null,recent:result.statistics.recent||null,expiresAt:fence.expiresAt,issuedAt:fence.certificate.issuedAt,fence:structuredClone(fence),cards:cards(player)};
+        return {status:kind==='fixture'?'FIXTURE_VALIDATED':'NATIVE_FENCE_VALIDATED',reason:'',selection:selection||null,recent:result.statistics.recent||null,expiresAt:fence.expiresAt,issuedAt:fence.certificate.issuedAt,fence:structuredClone(fence),cards:cards(player),csvResult:selection?null:structuredClone(result)};
       }catch(e){return unavailable(e.reason||'Combined Career authority could not be verified. Refresh identity and retry.');}
     }
+    async function validateExport(projection,state,personId,gate,now){
+      now=now||Date.now;
+      if(kind!=='native-owner'||!projection||projection.status!=='NATIVE_FENCE_VALIDATED'||projection.selection||!projection.csvResult)
+        throw new Error('Load overall Combined Career with current validation before exporting.');
+      state=M.validate(state);var person=state.persons.find(function(p){return p.personId===personId;}),result=projection.csvResult;
+      if(!person)throw new Error('Linked accounts changed. Review linked accounts and load Combined Career again.');
+      var fence=inspect(result,state,person,gate,now());
+      var receipt=await owner.validateFence(structuredClone(fence));
+      if(!receipt||receipt.available!==true||receipt.current!==true||!same(receipt.fence,fence))
+        throw new Error('Combined Career changed or validation expired. Review linked accounts and load Career again.');
+      inspect(result,state,person,gate,now());
+    }
     function recent(state,id,gate,count,now,trends){if(!recentEnabled||!Number.isSafeInteger(count)||count<1||count>12)return Promise.resolve(unavailable('Recent Session adapter or selection unavailable.'));return read(state,id,gate,now,{kind:trends?'session-trends':'recent-sessions',count:count});}
-    return Object.freeze({enabled:enabled,historyEnabled:historyEnabled,recentEnabled:recentEnabled,readRecent:function(s,id,g,count,now){return recent(s,id,g,count,now,false);},readTrends:function(s,id,g,count,now){return recent(s,id,g,count,now,true);},read:function(state,id,gate,now){return read(state,id,gate,now);},readSession:function(state,id,gate,value,now){try{return read(state,id,gate,now,{kind:'historical-session',sessionId:sessionId(value)});}catch(e){return Promise.resolve(unavailable(e.reason));}},list:function(state,id,gate,now){return read(state,id,gate,now,{kind:'history-catalog'});}});
+    return Object.freeze({validateExport:validateExport,enabled:enabled,historyEnabled:historyEnabled,recentEnabled:recentEnabled,readRecent:function(s,id,g,count,now){return recent(s,id,g,count,now,false);},readTrends:function(s,id,g,count,now){return recent(s,id,g,count,now,true);},read:function(state,id,gate,now){return read(state,id,gate,now);},readSession:function(state,id,gate,value,now){try{return read(state,id,gate,now,{kind:'historical-session',sessionId:sessionId(value)});}catch(e){return Promise.resolve(unavailable(e.reason));}},list:function(state,id,gate,now){return read(state,id,gate,now,{kind:'history-catalog'});}});
   }
   function cards(player){return METRICS.map(function(metric){return {id:metric[0],label:metric[1],value:Dashboard.careerMetricText(metric[0],metric[0]==='hands'?player.counters.hands:player.derived[metric[0]])};});}
   function sessionId(value){if(typeof value!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value))fail('Enter an exact historical Session UUID.');return value;}

@@ -4,7 +4,6 @@
   if (typeof window !== 'undefined' && root.PokerNowRuntimeScope && !root.PokerNowRuntimeScope.isPokerNowGamePage(window.location)) return;
 
   var DISPLAY_MODES = ['seat-overlays-only', 'seat-overlays-leaderboard', 'leaderboard-only', 'hidden'];
-  var OPPORTUNITY_STATS_LAYOUTS = ['combined', 'stacked'];
   var STAT_SOURCES = ['session', 'career'];
   var profileExplanation = root.PokerPlayerProfileExplanation;
   if (!profileExplanation && typeof module !== 'undefined' && module.exports) profileExplanation = require('./playerProfileExplanation.js');
@@ -64,10 +63,6 @@
       ? definition.seatFormatValue(value, stats || {})
       : definition.formatValue(value);
     return definition.shortLabel + ' ' + formatted;
-  }
-
-  function normalizeOpportunityStatsLayout(value) {
-    return OPPORTUNITY_STATS_LAYOUTS.includes(value) ? value : 'combined';
   }
 
   function compactStatLabels(stats, displayedStatIds) {
@@ -149,7 +144,7 @@
       vpipHands: count('vpipMade'), vpipOpportunities: count('vpipOpportunities'), vpip: percentage(count('vpipMade'), count('vpipOpportunities')),
       pfrHands: count('pfrMade'), pfrOpportunities: count('pfrOpportunities'), pfr: percentage(count('pfrMade'), count('pfrOpportunities')),
       af: calls > 0 ? aggressive / calls : aggressive > 0 ? Infinity : 0,
-      afDetails: { bets: aggressive, raises: 0, calls: calls },
+      afDetails: { aggressiveActions: aggressive, calls: calls },
       threeBetMade: count('threeBetMade'), threeBetOpportunities: count('threeBetOpportunities'),
       foldToThreeBet: count('foldToThreeBet'), foldToThreeBetOpportunities: count('foldToThreeBetOpportunities'),
       flopCBetMade: count('flopCBetMade'), flopCBetOpportunities: count('flopCBetOpportunities'),
@@ -165,26 +160,28 @@
     });
   }
 
-  function compactStatRows(stats, displayedStatIds, opportunityStatsLayout) {
+  function compactStatStripHtml(stats, displayedStatIds, renderItem) {
+    var ids = Array.isArray(displayedStatIds) ? displayedStatIds : overlayStats.DEFAULT_DISPLAYED_STAT_IDS;
+    return rowItems(overlayStats.definitionsFor(ids), stats).map(function (item) {
+      return '<span class="pnhud-seat-stat-segment">' + renderItem(item) + '</span>';
+    }).join('');
+  }
+
+  function compactStatRows(stats, displayedStatIds) {
     var ids = Array.isArray(displayedStatIds) ? displayedStatIds : overlayStats.DEFAULT_DISPLAYED_STAT_IDS;
     var definitions = overlayStats.definitionsFor(ids);
-    var ordinary = definitions.filter(function (definition) { return !Number.isFinite(definition.seatOpportunityOrder); });
-    var opportunity = definitions.filter(function (definition) { return Number.isFinite(definition.seatOpportunityOrder); }).sort(function (left, right) { return left.seatOpportunityOrder - right.seatOpportunityOrder; });
-    var rows = [];
-    for (var index = 0; index < ordinary.length; index += 4) rows.push(rowItems(ordinary.slice(index, index + 4), stats));
-    if (!opportunity.length) return rows;
-    var preflop = opportunity.filter(function (definition) { return definition.seatOpportunityGroup === 'preflop'; });
-    var flop = opportunity.filter(function (definition) { return definition.seatOpportunityGroup === 'flop'; });
-    var showdown = opportunity.filter(function (definition) { return definition.seatOpportunityGroup === 'showdown'; });
-    var standardOpportunity = opportunity.filter(function (definition) { return definition.seatOpportunityGroup !== 'showdown'; });
-    if (normalizeOpportunityStatsLayout(opportunityStatsLayout) === 'combined') {
-      if (standardOpportunity.length) rows.push(rowItems(standardOpportunity, stats));
-      if (showdown.length) rows.push(rowItems(showdown, stats));
-      return rows;
-    }
-    if (preflop.length) rows.push(rowItems(preflop, stats));
-    if (flop.length) rows.push(rowItems(flop, stats));
-    if (showdown.length) rows.push(rowItems(showdown, stats));
+    var rows = [], group = null, members = [];
+    definitions.forEach(function (definition) {
+      var next = !Number.isFinite(definition.seatOpportunityOrder) ? 'ordinary' :
+        definition.seatOpportunityGroup !== 'showdown' ? 'opportunity' : definition.seatOpportunityGroup;
+      if (members.length && (next !== group || next === 'ordinary' && members.length >= 4)) {
+        rows.push(rowItems(members, stats));
+        members = [];
+      }
+      group = next;
+      members.push(definition);
+    });
+    if (members.length) rows.push(rowItems(members, stats));
     return rows;
   }
 
@@ -192,11 +189,42 @@
     return String(playerId) + '|' + String(seatId);
   }
 
+  // PokerNow displays ten physical seats, rotated so a seated viewer is in slot one.
+  function spanSeatPlayer(snapshot, viewerId, position, name) {
+    if (!viewerId || viewerId === '<D>' || !snapshot || !Array.isArray(snapshot.seats) ||
+        !snapshot.players || !Number.isInteger(position) || position < 1 || position > 10 || !name) return null;
+    var physicalSeats = new Map();
+    var ids = new Set();
+    var viewerSeat = 1;
+    for (var pair of snapshot.seats) {
+      if (!Array.isArray(pair) || pair.length !== 2) return null;
+      var number = pair[0], id = pair[1];
+      if (!Number.isInteger(number) || number < 1 || number > 10 || physicalSeats.has(number) ||
+          typeof id !== 'string' || !id || id === '<D>' || ids.has(id)) return null;
+      physicalSeats.set(number, id);
+      ids.add(id);
+      if (id === viewerId) viewerSeat = number;
+    }
+    var occupant = physicalSeats.get((viewerSeat + position - 2) % 10 + 1);
+    var record = occupant && Object.prototype.hasOwnProperty.call(snapshot.players, occupant) && snapshot.players[occupant];
+    if (!occupant || !record || record.name !== name || (record.id && record.id !== occupant)) return null;
+    for (var other of ids) {
+      var player = snapshot.players[other];
+      if (!player || typeof player.name !== 'string' || !player.name || player.name === '<D>') return null;
+      if (other !== occupant && exactNameMatch(player.name, name)) return null;
+    }
+    return occupant;
+  }
+
   function scorePlayerSeat(player, seat, options) {
     options = options || {};
     var methods = [];
     var score = 0;
     var playerId = String(player.playerId || '');
+    var requiredId = seat.profilePlayerId || seat.spanPlayerId;
+    if ((seat.spanName || requiredId) && playerId !== requiredId) {
+      return { playerId: playerId, seatElementId: seat.elementId, score: 0, methods: [], qualified: false, rejectionReason: 'seat identity evidence requires a different player ID' };
+    }
     var directIds = (seat.directPlayerIds || []).map(String);
     if (playerId && directIds.includes(playerId)) { score += 1000000; methods.push('direct internal player ID'); }
     if (exactNameMatch(player.name, seat.displayedName)) { score += 100000; methods.push('exact displayed name match'); }
@@ -696,8 +724,8 @@
     return value === true;
   }
 
-  function statsKey(stats, displayedStatIds, opportunityStatsLayout, statSource) {
-    return normalizeStatSource(statSource) + '|' + overlayStats.formatOverlay(stats || {}, displayedStatIds || overlayStats.DEFAULT_DISPLAYED_STAT_IDS) + '|' + JSON.stringify(displayedStatIds || overlayStats.DEFAULT_DISPLAYED_STAT_IDS) + '|' + normalizeOpportunityStatsLayout(opportunityStatsLayout);
+  function statsKey(stats, displayedStatIds, statSource) {
+    return normalizeStatSource(statSource) + '|' + overlayStats.formatOverlay(stats || {}, displayedStatIds || overlayStats.DEFAULT_DISPLAYED_STAT_IDS) + '|' + JSON.stringify(displayedStatIds || overlayStats.DEFAULT_DISPLAYED_STAT_IDS);
   }
 
   function rectKey(rect) {
@@ -755,7 +783,7 @@
 
       accepted.forEach(function (entry, playerId) {
         var current = records.get(playerId);
-        var nextStatsKey = statsKey(entry.stats, entry.displayedStatIds, entry.opportunityStatsLayout, entry.statSource) + '|' + JSON.stringify(entry.assignedName || '');
+        var nextStatsKey = statsKey(entry.stats, entry.displayedStatIds, entry.statSource) + '|' + JSON.stringify(entry.assignedName || '');
         var nextProfileKey = profilePresentationKey(entry.displayedProfile, entry.showPlayerProfiles, entry.profileStatSource, entry.statSource);
         var nextRectKey = rectKey(entry.rect);
         if (!current) {
@@ -788,7 +816,7 @@
     return { reconcile: reconcile, clear: clear, records: records };
   }
 
-  var api = { DISPLAY_MODES: DISPLAY_MODES, OPPORTUNITY_STATS_LAYOUTS: OPPORTUNITY_STATS_LAYOUTS, STAT_SOURCES: STAT_SOURCES, PROFILE_PRESENTATIONS: PROFILE_PRESENTATIONS, PROFILE_ARCHETYPE_ORDER: PROFILE_ARCHETYPE_ORDER, normalizeDisplayMode: normalizeDisplayMode, normalizeStatSource: normalizeStatSource, normalizeOpportunityStatsLayout: normalizeOpportunityStatsLayout, normalizeLeaderboardOpen: normalizeLeaderboardOpen, overlaysEnabled: overlaysEnabled, detailsEnabled: detailsEnabled, visibilityForMode: visibilityForMode, modeForVisibility: modeForVisibility, normalizePlayerName: normalizedText, exactNameMatch: exactNameMatch, identityLabel: identityLabel, compactStatLabel: compactStatLabel, compactStatLabels: compactStatLabels, compactStatsLabel: compactStatsLabel, compactStatRows: compactStatRows, careerStatsToOverlayStats: careerStatsToOverlayStats, visibleProfilePresentation: visibleProfilePresentation, profileChipHtml: profileChipHtml, profileTooltipHtml: profileTooltipHtml, profilePresentationKey: profilePresentationKey, scorePlayerSeat: scorePlayerSeat, assignPlayersToSeats: assignPlayersToSeats, chooseAnchorCandidate: chooseAnchorCandidate, placeOverlay: placeOverlay, clampPlacement: clampPlacement, accessibleSeatHudPlacement: accessibleSeatHudPlacement, tableRectForSeats: tableRectForSeats, canonicalSeatHudSide: canonicalSeatHudSide, canonicalSeatHudPlacement: canonicalSeatHudPlacement, layoutCanonicalSeatHudOverlays: layoutCanonicalSeatHudOverlays, relativeOffset: relativeOffset, manualPlacement: manualPlacement, rectsOverlap: rectsOverlap, stackingContextReasons: stackingContextReasons, stackingContextChain: stackingContextChain, intersectRects: intersectRects, subtractRect: subtractRect, nativePanelVisibleFragments: nativePanelVisibleFragments, chooseOverlayPlacement: chooseOverlayPlacement, layoutOverlays: layoutOverlays, layoutHybridOverlays: layoutHybridOverlays, layoutWithheldPlaceholders: layoutWithheldPlaceholders, createController: createController };
+  var api = { DISPLAY_MODES: DISPLAY_MODES, STAT_SOURCES: STAT_SOURCES, PROFILE_PRESENTATIONS: PROFILE_PRESENTATIONS, PROFILE_ARCHETYPE_ORDER: PROFILE_ARCHETYPE_ORDER, normalizeDisplayMode: normalizeDisplayMode, normalizeStatSource: normalizeStatSource, normalizeLeaderboardOpen: normalizeLeaderboardOpen, overlaysEnabled: overlaysEnabled, detailsEnabled: detailsEnabled, visibilityForMode: visibilityForMode, modeForVisibility: modeForVisibility, normalizePlayerName: normalizedText, exactNameMatch: exactNameMatch, identityLabel: identityLabel, compactStatLabel: compactStatLabel, compactStatLabels: compactStatLabels, compactStatsLabel: compactStatsLabel, compactStatRows: compactStatRows, compactStatStripHtml: compactStatStripHtml, careerStatsToOverlayStats: careerStatsToOverlayStats, visibleProfilePresentation: visibleProfilePresentation, profileChipHtml: profileChipHtml, profileTooltipHtml: profileTooltipHtml, profilePresentationKey: profilePresentationKey, spanSeatPlayer: spanSeatPlayer, scorePlayerSeat: scorePlayerSeat, assignPlayersToSeats: assignPlayersToSeats, chooseAnchorCandidate: chooseAnchorCandidate, placeOverlay: placeOverlay, clampPlacement: clampPlacement, accessibleSeatHudPlacement: accessibleSeatHudPlacement, tableRectForSeats: tableRectForSeats, canonicalSeatHudSide: canonicalSeatHudSide, canonicalSeatHudPlacement: canonicalSeatHudPlacement, layoutCanonicalSeatHudOverlays: layoutCanonicalSeatHudOverlays, relativeOffset: relativeOffset, manualPlacement: manualPlacement, rectsOverlap: rectsOverlap, stackingContextReasons: stackingContextReasons, stackingContextChain: stackingContextChain, intersectRects: intersectRects, subtractRect: subtractRect, nativePanelVisibleFragments: nativePanelVisibleFragments, chooseOverlayPlacement: chooseOverlayPlacement, layoutOverlays: layoutOverlays, layoutHybridOverlays: layoutHybridOverlays, layoutWithheldPlaceholders: layoutWithheldPlaceholders, createController: createController };
   root.PokerSeatOverlay = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

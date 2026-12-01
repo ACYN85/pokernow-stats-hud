@@ -400,6 +400,8 @@ var allowedMethods = Object.freeze({
   readCareerHandMemberships: true,
   backfillCareerSessionProjections: true,
   readCareerSessionProjections: true,
+  getCareerSessionCsv: true,
+  validateCareerSessionCsv: true,
   readCareerSessionProjectionPage: true,
   careerLedgerInfo: true,
   careerPlayerRecordInfo: true,
@@ -487,6 +489,11 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
         throw new Error('Backup v2 pages can only be opened from PokerNow Settings');
       await chrome.tabs.create({ url: chrome.runtime.getURL(page), openerTabId: sender.tab.id });
       return { opened: true };
+    }
+    if (['getCareerSessionCsv', 'validateCareerSessionCsv'].indexOf(message.method) >= 0) {
+      if (!sender || sender.id !== chrome.runtime.id || !sender.tab || !globalThis.PokerNowRuntimeScope.isPokerNowGamePage(sender.url) ||
+          !Array.isArray(message.args) || message.args.length !== 1)
+        throw new Error('Session analysis export is available only from the PokerNow HUD with one selected saved Session.');
     }
     var service = await careerService();
     if (message.method === 'prepareBackupV2Publication') {

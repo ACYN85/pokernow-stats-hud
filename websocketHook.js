@@ -185,7 +185,21 @@
       var socketRecord = recordSocket({ socketId: 'pnhud-ws-' + socketSequence, creationOrder: socketSequence, url: String(url), protocols: protocols === undefined ? [] : (Array.isArray(protocols) ? protocols.slice() : [String(protocols)]), createdAt: Date.now(), lifecycleType: 'created', timestamp: Date.now() });
       this.addEventListener('open', function () { recordSocket({ socketId: socketRecord.socketId, lifecycleType: 'open', timestamp: Date.now() }); });
       this.addEventListener('message', function (event) { relay(socketRecord, 'incoming', event.data); });
-      this.addEventListener('close', function (event) { recordSocket({ socketId: socketRecord.socketId, lifecycleType: 'close', timestamp: Date.now(), code: event.code, reason: event.reason, wasClean: event.wasClean }); });
+      this.addEventListener('close', function (event) {
+        recordSocket({ socketId: socketRecord.socketId, lifecycleType: 'close', timestamp: Date.now(), code: event.code, reason: event.reason, wasClean: event.wasClean });
+        if (!event.isTrusted) return;
+        function publishClose() {
+          if (active && mainWorldGameGuard(window.location)) {
+            bridge({ source: 'pokernow-stats-hud-main', type: 'websocket-source-close', hookInstanceId: hookInstanceId, socketId: socketRecord.socketId });
+          }
+        }
+        // A close follows any earlier frame whose Blob is still being decoded.
+        if (relayPendingCount === 0) publishClose();
+        else {
+          relayPendingCount += 1;
+          relayQueue = relayQueue.then(publishClose).finally(function () { relayPendingCount -= 1; });
+        }
+      });
       this.addEventListener('error', function () { recordSocket({ socketId: socketRecord.socketId, lifecycleType: 'error', timestamp: Date.now() }); });
       var nativeSend = this.send;
       this.send = function (data) { relay(socketRecord, 'outgoing', data); return nativeSend.call(this, data); };

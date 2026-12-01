@@ -35,16 +35,16 @@
     return { element: element, created: true };
   }
 
-  function ensureRoots(documentLike, mode) {
+  function ensureRoots(documentLike, mode, options) {
     if (!documentLike || !documentLike.documentElement) throw new Error('HUD root bootstrap requires document.documentElement');
     var parent = documentLike.body || documentLike.documentElement;
     var visibility = visibilityForMode(mode);
     var details = createRoot(documentLike, parent, ROOT_IDS.details, 'div');
     var overlay = createRoot(documentLike, parent, ROOT_IDS.overlay, 'div');
-    var toggle = createRoot(documentLike, parent, ROOT_IDS.toggle, 'button');
+    var toggle = options && options.createToggle === false ? { element: null, created: false } : createRoot(documentLike, parent, ROOT_IDS.toggle, 'button');
     details.element.style.display = visibility.detailsVisible ? 'block' : 'none';
     overlay.element.style.display = visibility.overlaysVisible ? 'block' : 'none';
-    toggle.element.style.display = 'block';
+    if (toggle.element) toggle.element.style.display = 'block';
     return {
       mode: visibility.mode,
       visibility: visibility,

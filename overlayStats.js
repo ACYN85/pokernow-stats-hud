@@ -13,7 +13,7 @@
   var DEFAULT_DISPLAYED_STAT_IDS = Object.freeze(['hands', 'vpip', 'pfr', 'af', 'threeBet', 'foldToThreeBet', 'flopCBet', 'foldToFlopCBet', 'wtsd', 'wsd']);
 
   function percentage(value) {
-    return Math.round(Number(value || 0)) + '%';
+    return value === null ? UNAVAILABLE_PLACEHOLDER : Math.round(Number(value || 0)) + '%';
   }
 
   function aggressionFactor(value) {
@@ -29,7 +29,13 @@
   }
 
   function observedLeaderboardPercentage(value, playerStats) {
-    return hasObservedHands(playerStats) ? Number(value || 0).toFixed(1) + '%' : UNAVAILABLE_PLACEHOLDER;
+    return value !== null && hasObservedHands(playerStats) ? (Math.round(Number(value || 0) * 10) / 10).toFixed(1) + '%' : UNAVAILABLE_PLACEHOLDER;
+  }
+
+  function preflopValue(stats,field,numerator,denominator) {
+    if (stats?.[denominator] === 0) return null;
+    if (Number.isFinite(stats?.[numerator]) && stats[denominator] > 0) return stats[numerator] / stats[denominator] * 100;
+    return Number(stats?.[field] || 0);
   }
 
   function observedAggressionFactor(value, playerStats) {
@@ -96,7 +102,7 @@
       shortLabel: 'VPIP',
       tableLabel: 'VPIP',
       category: 'Preflop',
-      getValue: function (playerStats) { return Number(playerStats && playerStats.vpip || 0); },
+      getValue: function (playerStats) { return preflopValue(playerStats,'vpip','vpipHands','vpipOpportunities'); },
       formatValue: percentage,
       seatFormatValue: observedPercentage,
       leaderboardFormatValue: observedLeaderboardPercentage,
@@ -130,7 +136,7 @@
       shortLabel: 'PFR',
       tableLabel: 'PFR',
       category: 'Preflop',
-      getValue: function (playerStats) { return Number(playerStats && playerStats.pfr || 0); },
+      getValue: function (playerStats) { return preflopValue(playerStats,'pfr','pfrHands','pfrOpportunities'); },
       formatValue: percentage,
       seatFormatValue: observedPercentage,
       leaderboardFormatValue: observedLeaderboardPercentage,
@@ -352,14 +358,15 @@
           var bets = Number(detail.bets || 0);
           var raises = Number(detail.raises || 0);
           var calls = Number(detail.calls || 0);
-          var aggressive = bets + raises;
+          var aggregateOnly = Number.isFinite(detail.aggressiveActions) && detail.bets === undefined && detail.raises === undefined;
+          var aggressive = aggregateOnly ? detail.aggressiveActions : bets + raises;
           var display = detail.display || aggressionFactor(playerStats && playerStats.af);
           var numerator = count('Aggressive actions', aggressive);
           var denominator = count('Calls', calls);
-          var components = [count('Bets', bets), count('Raises', raises)];
+          var components = aggregateOnly ? [] : [count('Bets', bets), count('Raises', raises)];
           return {
             displayedValue: context && context.displayedValue,
-            calculation: '(' + bets + ' + ' + raises + ') \u00f7 ' + calls + ' = ' + display,
+            calculation: (aggregateOnly ? aggressive : '(' + bets + ' + ' + raises + ')') + ' \u00f7 ' + calls + ' = ' + display,
             numerator: numerator,
             denominator: denominator,
             components: components,
@@ -403,7 +410,7 @@
 
     (rawIds || []).forEach(function (rawId) {
       var id = typeof rawId === 'string' ? rawId : '';
-      if (!id || !catalog[id]) {
+      if (!id || !Object.hasOwn(catalog, id)) {
         invalidIdsRemoved.push(rawId);
         return;
       }
@@ -442,7 +449,7 @@
 
   function definitionsFor(ids, catalog) {
     catalog = catalog || STAT_CATALOG;
-    return (ids || []).map(function (id) { return catalog[id]; }).filter(Boolean);
+    return (ids || []).map(function (id) { return Object.hasOwn(catalog, id) ? catalog[id] : null; }).filter(Boolean);
   }
 
   function availableDefinitions(displayedIds, catalog) {

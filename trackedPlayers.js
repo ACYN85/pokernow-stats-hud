@@ -103,16 +103,16 @@
     var seen = formatLastSeen(row.lastSeenAt, now);
     var id = shortId(row.identityLabel||row.playerId);
     var label = row.assignedName || row.nativeName;
-    return '<button type="button" class="pnhud-tracked-player-row" data-tracked-player-id="' + esc(row.playerId) + '" data-tracked-player-name="' + esc(row.nativeName) + '" aria-label="Open ' + esc(label) + ' player dashboard">' +
-      '<span class="pnhud-tracked-player-primary"><strong>' + esc(label) + '</strong>' + (row.assignedName ? '<small>PokerNow: ' + esc(row.nativeName) + '</small>' : '') + '<small>' + (row.handsAvailable ? esc(row.hands) + ' ' + (row.hands === 1 ? 'hand' : 'hands') : 'Hand count unavailable') + ' \u00b7 <span title="' + esc(seen.title) + '">' + esc(seen.text) + '</span></small></span>' +
-      '<span class="pnhud-tracked-player-id" title="Stable player ID: ' + esc(row.identityLabel||row.playerId) + '">' + esc(id) + '</span></button>';
+    return '<button type="button" class="pnhud-tracked-player-row" data-tracked-player-id="' + esc(row.playerId) + '" data-tracked-player-name="' + esc(row.nativeName) + '" aria-label="Open ' + esc(label) + ' player dashboard · PokerNow player ID: ' + esc(row.identityLabel||row.playerId) + '">' +
+      '<span class="pnhud-tracked-player-primary"><strong>' + esc(label) + '</strong>' + (row.assignedName ? '<small>PokerNow nickname: ' + esc(row.nativeName) + '</small>' : '') + '<small>' + (row.handsAvailable ? esc(row.hands) + ' ' + (row.hands === 1 ? 'hand' : 'hands') : 'Hand count unavailable') + ' \u00b7 <span title="' + esc(seen.title) + '">' + esc(seen.text) + '</span></small></span>' +
+      '<span class="pnhud-tracked-player-id" title="PokerNow player ID: ' + esc(row.identityLabel||row.playerId) + '">' + esc(id) + '</span></button>';
   }
 
   function bodyHtml(state, rows) {
     if (state.loading && !state.summaries.length) return '<div class="pnhud-tracked-players-state" role="status"><strong>Preparing tracked players\u2026</strong><span>Career summaries are loading or completing their one-time preparation.</span></div>';
     if (state.error && !state.summaries.length) return '<div class="pnhud-tracked-players-state pnhud-tracked-players-error" role="status"><strong>Tracked players unavailable</strong><span>' + esc(state.error) + '</span><button type="button" class="pnhud-tracked-players-retry">Try again</button></div>';
     if (!state.summaries.length) return '<div class="pnhud-tracked-players-state"><strong>No tracked players yet</strong><span>Players will appear after finalized hands are saved to Career.</span></div>';
-    if (!rows.length) return '<div class="pnhud-tracked-players-state"><strong>No matching players</strong><span>Try a display name or any part of a stable ID.</span></div>';
+    if (!rows.length) return '<div class="pnhud-tracked-players-state"><strong>No matching players</strong><span>Try an assigned name, PokerNow nickname or player ID.</span></div>';
     return '<div class="pnhud-tracked-player-list" role="list">' + rows.map(function (row) { return rowHtml(row, state.now); }).join('') + '</div>';
   }
 
@@ -122,8 +122,11 @@
     var paged=Number.isInteger(state.pageSize)&&state.pageSize>0,pageSize=paged?Math.min(50,state.pageSize):Math.max(1,matching),pages=Math.max(1,Math.ceil(matching/pageSize)),page=Math.max(1,Math.min(pages,Number.isInteger(state.page)?state.page:1));
     if(paged)rows=rows.slice((page-1)*pageSize,page*pageSize);
     var loading = state.loading && summaries.length ? '<span class="pnhud-tracked-players-updating" role="status">Updating\u2026</span>' : '';
-    return '<div class="pnhud-tracked-players-window" ><header><div><h2>Tracked Players</h2><p>Browse Career identities and open the existing Player Dashboard.</p></div></header>' +
-      '<div class="pnhud-tracked-players-controls"><label><span>Search</span><input type="search" class="pnhud-tracked-players-search" autocomplete="off" placeholder="Name or stable ID" value="' + esc(state.search) + '"></label><label><span>Sort</span><select class="pnhud-tracked-players-sort"><option value="recent"' + (validSort(state.sort) === SORT_RECENT ? ' selected' : '') + '>Most recent</option><option value="hands"' + (validSort(state.sort) === SORT_HANDS ? ' selected' : '') + '>Most hands</option><option value="name"' + (validSort(state.sort) === SORT_NAME ? ' selected' : '') + '>Name A\u2013Z</option></select></label></div>' +
+    return '<div class="pnhud-tracked-players-window" ><header><div><h2>Tracked Players</h2><p>Choose a player for Career exports or Session History.</p></div></header>' +
+      (state.open ? '<div class="pnhud-settings-control-row"><button type="button" class="pnhud-tracked-export"' +
+        (state.csvBusy || state.loading || !summaries.length ? ' disabled' : '') + '>Export all saved accounts’ Career CSV</button><span class="pnhud-tracked-csv-status" tabindex="-1" role="status">' +
+        esc(state.csvStatus || '') + '</span></div>' : '') + '' +
+      '<div class="pnhud-tracked-players-controls"><label><span>Search</span><input type="search" class="pnhud-tracked-players-search" autocomplete="off" placeholder="Assigned name, nickname or ID" value="' + esc(state.search) + '"></label><label><span>Sort</span><select class="pnhud-tracked-players-sort"><option value="recent"' + (validSort(state.sort) === SORT_RECENT ? ' selected' : '') + '>Most recent</option><option value="hands"' + (validSort(state.sort) === SORT_HANDS ? ' selected' : '') + '>Most hands</option><option value="name"' + (validSort(state.sort) === SORT_NAME ? ' selected' : '') + '>Name A\u2013Z</option></select></label></div>' +
       '<div class="pnhud-tracked-players-meta"><span>' + esc(resultCount(matching, summaries.length, state.search)) + '</span>' + loading + '</div>' +
       '<div class="pnhud-tracked-players-results">' + bodyHtml(Object.assign({}, state, { summaries: summaries }), rows) + '</div>'+(paged?'<nav aria-label="Tracked player pages"><button data-tracked-page="previous"'+(page===1?' disabled':'')+'>Previous</button><span>Page '+page+' of '+pages+' · '+matching+' matches</span><button data-tracked-page="next"'+(page===pages?' disabled':'')+'>Next</button></nav>':'')+'</div>';
   }

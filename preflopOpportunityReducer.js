@@ -233,10 +233,18 @@
     return null;
   }
 
-  function classifyThreeBetDecision(contribution, playerId, player, action, isBoundaryRaise, interveningCallers) {
+  function classifyThreeBetDecision(contribution, playerId, player, action, isBoundaryRaise, interveningCallers, canFaceRaise) {
     var target = contribution.players[playerId];
     if (!action) {
       setThreeBet(target, false, false, null, 'action_not_reached_before_three_bet_or_boundary', []);
+      return;
+    }
+    if (canFaceRaise === null) {
+      setThreeBet(target, null, null, null, 'opponent_capacity_unknown', actionEvidence(action));
+      return;
+    }
+    if (!canFaceRaise) {
+      setThreeBet(target, false, false, null, 'no_live_opponent_can_face_reraise', actionEvidence(action));
       return;
     }
     if (action.type === 'raise') {
@@ -262,6 +270,28 @@
       setThreeBet(target, null, null, null, 'legal_full_reraise_capacity_unknown', actionEvidence(action));
       addAmbiguity(contribution.ambiguities, AMBIGUITY_CODES.LEGAL_CAPACITY_UNKNOWN, 'A response to the opening raise lacked enough stack/threshold evidence to prove a full re-raise was legal.', actionEvidence(action));
     }
+  }
+
+  function raiseableDecisions(actions, playerIds, playerMap, openingPrice) {
+    // Only decisions at the first opening price feed 3Bet. A live seat with
+    // exactly the call (or less) cannot contest an additional chip.
+    var available = new Set(playerIds);
+    var decisions = new Map();
+    actions.forEach(function (action) {
+      var id = String(action.playerId);
+      if (available.has(id)) {
+        var canFace = false;
+        for (var other of available) {
+          if (other === id) continue;
+          var stack = playerMap[other]?.startingStack;
+          if (!numeric(stack) || !numeric(openingPrice)) canFace = null;
+          else if (stack > openingPrice) { canFace = true; break; }
+        }
+        decisions.set(action, canFace);
+      }
+      if (action.type === 'fold' || action.type === 'partial_call' || action.isAllIn === true) available.delete(id);
+    });
+    return decisions;
   }
 
   function foldToThreeBetEligibility(actions, threeBetIndex, playerId, threeBettorId) {
@@ -402,9 +432,11 @@
     var interveningCallers = uniqueStrings(between.filter(function (action) {
       return action.type === 'call';
     }).map(function (action) { return action.playerId; }));
-    var validThreeBet = Boolean(secondRaise && secondRaise.isFullRaise === true);
+    var dealtIds = record.streets?.preflop?.entrants || Object.keys(playerMap);
+    var canRaise = raiseableDecisions(actions, dealtIds.map(String), playerMap, openAction.amountTo);
+    var validThreeBet = Boolean(secondRaise && secondRaise.isFullRaise === true && canRaise.get(secondRaise) === true);
     var shortOrNonFull = Boolean(secondRaise && secondRaise.isFullRaise === false);
-    var unknownSecondRaise = Boolean(secondRaise && secondRaise.isFullRaise !== true && secondRaise.isFullRaise !== false);
+    var unknownSecondRaise = Boolean(secondRaise && !validThreeBet && !shortOrNonFull);
     contribution.hand.validThreeBetSequence = validThreeBet ? true : unknownSecondRaise ? null : false;
     contribution.hand.threeBettor = validThreeBet ? String(secondRaise.playerId) : null;
     contribution.hand.interveningCallers = validThreeBet ? interveningCallers : [];
@@ -422,7 +454,8 @@
         setThreeBet(contribution.players[playerId], null, null, null, 'action_after_unsupported_reraise_boundary', actionEvidence(secondRaise));
         return;
       }
-      classifyThreeBetDecision(contribution, playerId, playerMap[playerId], decision, Boolean(decision && decision === secondRaise), interveningCallers);
+      classifyThreeBetDecision(contribution, playerId, playerMap[playerId], decision,
+        Boolean(decision && decision === secondRaise), interveningCallers, canRaise.get(decision));
     });
 
     if (!secondRaise) {

@@ -9,10 +9,11 @@
   if (typeof module !== 'undefined' && module.exports) insights = require('./playerInsights.js');
   if (typeof module !== 'undefined' && module.exports) personal = require('./personalLeakAnalysis.js');
   if (typeof module !== 'undefined' && module.exports) strategic = require('./strategicImplications.js');
-  var api = factory(evidence, insights, personal, strategic);
+  var aggregator = typeof module !== 'undefined' && module.exports ? require('./careerStatsAggregator.js') : root.PokerCareerStatsAggregator;
+  var api = factory(evidence, insights, personal, strategic, aggregator);
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.PokerPlayerDashboard = api;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (Evidence, Insights, Personal, Strategic) {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Evidence, Insights, Personal, Strategic, Aggregator) {
   'use strict';
   var PROFILE_ORDER = Object.freeze(['Nit', 'TAG', 'LAG', 'Tight Passive', 'Loose Passive', 'Calling Station', 'Maniac']);
   // Forty exact observations retain the Career table-context maturity gate.
@@ -669,18 +670,27 @@
   function assignedNameEditorHtml(state) {
     if (!Object.prototype.hasOwnProperty.call(state, 'assignedNameReady')) return '';
     var disabled = !state.assignedNameReady || state.assignedNameBusy ? ' disabled' : '';
-    var nativeIdentity = 'PokerNow: ' + (state.nativeName || 'Unavailable') + ' · ID ' + state.playerId;
+    var nativeIdentity = 'PokerNow nickname: ' + (state.nativeName || 'Unavailable') + ' · PokerNow player ID: ' + state.playerId;
     return '<details class="pnhud-dashboard-section pnhud-assigned-name-editor" data-assigned-name-player-id="' + esc(state.playerId) + '"' + (state.assignedNameEditorOpen ? ' open' : '') + '><summary class="pnhud-assigned-name-toggle" title="' + esc(nativeIdentity) + '">Edit assigned name</summary><div><small>' + esc(nativeIdentity) + '</small></div>' +
-      '<div class="pnhud-assigned-name-controls"><input class="pnhud-assigned-name-input" type="text" maxlength="200" autocomplete="off" aria-label="Local display name" placeholder="Use PokerNow nickname" value="' + esc(state.assignedNameDraft || '') + '"' + disabled + '>' +
-      '<button type="button" class="pnhud-assigned-name-save"' + disabled + '>Save</button><button type="button" class="pnhud-assigned-name-clear"' + disabled + '>Clear</button></div>' +
-      '<span role="status" aria-live="polite">' + esc(state.assignedNameStatus || '') + '</span><p class="pnhud-dashboard-help">Private local label for this PokerNow ID. Does not verify identity or combine statistics.</p></details>';
+      '<div class="pnhud-assigned-name-controls"><label class="pnhud-assigned-name-field">Assigned name<input class="pnhud-assigned-name-input" type="text" maxlength="200" autocomplete="off" aria-label="Assigned name" placeholder="Use PokerNow nickname" value="' + esc(state.assignedNameDraft || '') + '"' + disabled + '></label>' +
+      '<button type="button" class="pnhud-assigned-name-save"' + disabled + '>Save assigned name</button><button type="button" class="pnhud-assigned-name-clear"' + disabled + '>Remove assigned name</button></div>' +
+      '<span role="status" aria-live="polite">' + esc(state.assignedNameStatus || '') + '</span><p class="pnhud-dashboard-help">Only changes names shown in this HUD, not PokerNow itself. Does not verify identity or link accounts. Remove the assigned name to use the PokerNow nickname again.</p></details>';
+  }
+  function sessionCsvHtml(state) {
+    if(state.mode!=='history-detail'||state.sessionCsvEnabled!==true)return '';
+    var current=Boolean(state.selectedHistorySessionId&&state.selectedHistorySessionId===state.currentHistoricalSessionId);
+    return '<section class="pnhud-dashboard-section pnhud-career-csv pnhud-session-csv" aria-label="Session analysis export"><button type="button" data-session-csv'+(state.sessionCsvBusy||state.loading||state.error||!state.selectedHistorySessionId?' disabled':'')+'>Export Session CSV — all players</button><p class="pnhud-dashboard-help">All recorded participants in this saved Session, across all filters; not just this player. '+(current?'Current Session: saved hands so far. ':'')+'Retained captured hands may omit hands actually played. Analysis CSV — cannot restore extension data. Import ID columns as Text.</p><p role="status" aria-live="polite" tabindex="-1" data-session-csv-status>'+esc(state.sessionCsvStatus||'')+'</p></section>';
+  }
+  function careerCsvHtml(state) {
+    if(state.mode!=='career'||state.nativeTarget||state.careerCsvEnabled!==true)return '';
+    return '<section class="pnhud-dashboard-section pnhud-career-csv" aria-label="Career analysis export"><button type="button" data-career-csv="individual"'+(state.careerCsvBusy||state.loading||state.error?' disabled':'')+'>Export Career CSV</button><p class="pnhud-dashboard-help">This account’s full saved Career. CSV files cannot restore data.</p><p role="status" aria-live="polite" tabindex="-1" data-career-csv-status>'+esc(state.careerCsvStatus||'')+'</p></section>';
   }
   function render(state) {
     state = state || {};
     // Notes ends the ordinary body; History list/Trends have no Notes, so use
     // their body footer without adding or rearranging unrelated sections.
     var bodyEnd = '</div><button type="button" class="pnhud-dashboard-resize"';
-    return renderStats(state).replace(bodyEnd, assignedNameEditorHtml(state) + bodyEnd);
+    return renderStats(state).replace(bodyEnd, sessionCsvHtml(state) + careerCsvHtml(state) + assignedNameEditorHtml(state) + bodyEnd);
   }
   function renderStats(state) {
     state = state || {}; if (state.mode === 'history-list') return historyListHtml(state); if (state.mode === 'history-trends') return historyTrendHtml(state);
@@ -728,5 +738,176 @@
     if(scope==='recent'){state.nativeRecentOnly=true;state.recentWindow={type:'sessions',count:5};state.recentComparison={recent:{selectedPlayerHandCount:stats.player?.counters?.hands||0,selectedSessionCount:stats.recent?.selectedSessionIds?.length||0}};}
     var html=render(state);if(scope==='career'&&result.available&&result.grouped===false)html=html.replace('<div class="pnhud-dashboard-body">','<div class="pnhud-dashboard-body"><p role="note">Raw V1.5 Career uses normalized ID keys. Original historical typed participation is not established by this view.</p>');return state.error||state.loading?html.replace(' · 0 hands</p>',' · Data unavailable</p>'):html;
   }
-  return Object.freeze({ renderNative:renderNative,PROFILE_ORDER: PROFILE_ORDER, POSITION_OPTIONS: POSITION_OPTIONS, SITUATION_OPTIONS: SITUATION_OPTIONS, TABLE_SIZE_OPTIONS: TABLE_SIZE_OPTIONS, RECENT_WINDOW_OPTIONS: RECENT_WINDOW_OPTIONS, CORE_IDS: CORE_IDS, RELATIONAL_IDS: RELATIONAL_IDS, TREND_IDS: TREND_IDS, CAREER_CONTEXT_POLICY: CAREER_CONTEXT_POLICY, createGeometryController: createGeometryController, careerProfile: careerProfile, fromSession: fromSession, fromCareer: fromCareer, fromCounterResult: fromCounterResult, selectTrendWindow: selectTrendWindow, trendDelta: trendDelta, careerRevisionsMatch: careerRevisionsMatch, requestMatches: requestMatches, trendDetailPage: trendDetailPage, sessionTrendChart: sessionTrendChart, sessionTrendDetails: sessionTrendDetails, render: render, percentageText: percentageText, afText: afText, careerMetricText: careerMetricText });
+
+  // Analysis CSV stays on the existing Dashboard load path. No persistence or backup codec.
+  var CSV_METRICS = Object.freeze([
+    ['VPIP (%)','vpip','vpipMade','vpipOpportunities'], ['PFR (%)','pfr','pfrMade','pfrOpportunities'],
+    ['AF','af','postflopAggressiveActions','postflopCalls'], ['3Bet (%)','threeBet','threeBetMade','threeBetOpportunities'],
+    ['F3B (%)','foldToThreeBet','foldToThreeBet','foldToThreeBetOpportunities'],
+    ['Flop CBet (%)','flopCBet','flopCBetMade','flopCBetOpportunities'],
+    ['FCB (%)','foldToFlopCBet','foldToFlopCBet','foldToFlopCBetOpportunities'],
+    ['WTSD (%)','wtsd','wtsdMade','wtsdOpportunities'], ['W$SD (%)','wsd','wsdMade','wsdOpportunities']
+  ]);
+  var CSV_HEADERS = Object.freeze(['Exported at UTC','Dataset','Career view','Data scope','Capture scope',
+    'PokerNow player ID','Original ID type','Assigned name','PokerNow nickname','Nickname source',
+    'Linked group ID','Linked group name','Source accounts (typed JSON)','Hands'].concat(
+      CSV_METRICS.reduce(function(columns,m){return columns.concat([m[0],m[2],m[3]]);},[])));
+  function csvCell(value) {
+    var text=String(value===null||value===undefined?'':value);
+    // Visible prefix; never use an executable formula to force text formatting.
+    // Cover whitespace, controls/format characters and fullwidth formula prefixes.
+    if (/^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]/u.test(text)||/^[\p{Cc}\p{Cf}]/u.test(text)) text='text: '+text;
+    return '"'+text.replace(/"/g,'""')+'"';
+  }
+  function csvMetricValues(stats) {
+    var c=stats.counters,d=stats.derived,values=[];
+    var derived=Aggregator.deriveCounters(c);
+    CSV_METRICS.forEach(function(m){
+      var n=c[m[2]],denominator=c[m[3]],af=m[1]==='af';
+      var supported=exactCounter(n)&&exactCounter(denominator)&&(af||n<=denominator);
+      var value='N/A',actual=d[m[1]],expected=derived[m[1]];
+      if(supported&&Object.prototype.hasOwnProperty.call(d,m[1])){
+        // Chrome JSON messaging changes Infinity to null; exact AF counters
+        // disambiguate it using the original aggregator derivation.
+        if(expected===Infinity&&(actual===Infinity||actual===null))value='Infinity';
+        else if(expected!==null&&Number.isFinite(actual)){
+          if(actual!==expected)throw new Error('Career rates do not match their counters. Reload Career and try again.');
+          value=actual.toFixed(af?2:1);
+        }
+      }
+      values.push(value,supported?n:'N/A',supported?denominator:'N/A');
+    });
+    return values;
+  }
+  function csvSerialize(data,at) {
+    if(!data||!['Individual','Combined'].includes(data.view)||!data.stats||!data.stats.counters||!data.stats.derived)
+      throw new Error('Career counters are unavailable. Reload Career and try again.');
+    var c=data.stats.counters;
+    if(!exactCounter(c.hands))throw new Error('Career hand count is unavailable. Reload Career and try again.');
+    var id=data.view==='Individual'?data.playerId:data.groupId;
+    if(typeof id!=='string'||!id)throw new Error('The selected identity is unavailable. Select it again.');
+    if(data.view==='Combined'&&(!Array.isArray(data.members)||!data.members.length||data.members.some(function(member){
+      return typeof member!=='string'&&!(typeof member==='number'&&Number.isSafeInteger(member));
+    })))throw new Error('Linked source IDs are unavailable. Review linked accounts again.');
+    var stamp=new Date(at===undefined?Date.now():at).toISOString();
+    var values=[stamp,'Career statistics',data.view,'Overall cumulative Career; unfiltered',
+      'Captured accepted hands only; uncaptured and pending hands not implied',
+      data.view==='Individual'?data.playerId:'',data.view==='Individual'?typeof data.playerId:'',
+      data.view==='Individual'?data.assignedName||'':'',data.view==='Individual'?data.nickname||'':'',
+      data.view==='Individual'&&data.nickname?'Latest recorded Career nickname':'',
+      data.view==='Combined'?data.groupId:'',data.view==='Combined'?data.groupName||'':'',
+      JSON.stringify((data.view==='Combined'?data.members:[data.playerId]).map(function(member){return {type:typeof member,id:member};})),c.hands];
+    values=values.concat(csvMetricValues(data.stats));
+    var safeId=id.replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,64)||'identity';
+    return {fileName:'pokernow-'+data.view.toLowerCase()+'-career-'+safeId+'-'+stamp.replace(/[:.]/g,'-')+'.csv',
+      text:'\ufeff'+CSV_HEADERS.map(csvCell).join(',')+'\r\n'+values.map(csvCell).join(',')+'\r\n'};
+  }
+
+  var SESSION_CSV_HEADERS=Object.freeze(['Exported at UTC','Dataset','Data source','Capture scope','Canonical Session UUID',
+    'Provider','Host','Game/room ID','First captured hand UTC','Last captured hand UTC','Captured Session hand count',
+    'PokerNow player ID','Original ID type','Assigned name','PokerNow nickname','Nickname source','Source account (typed JSON)','Hands'].concat(
+      CSV_METRICS.reduce(function(columns,m){return columns.concat([m[0],m[2],m[3]]);},[])));
+  function csvSession(data,at) {
+    if(!data||!data.session||typeof data.session.sessionId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(data.session.sessionId)||
+        !Array.isArray(data.players)||!data.players.length||!exactCounter(data.session.capturedHandCount)||data.session.capturedHandCount<1)
+      throw new Error('Select an available canonical saved Session, then retry the export.');
+    var session=data.session,stamp=new Date(at===undefined?Date.now():at).toISOString(),seen=new Set();
+    function time(value){if(value===null)return '';if(!exactCounter(value))throw new Error('Saved Session timestamps are unavailable. Reload History and retry.');return new Date(value).toISOString();}
+    var prefix=[stamp,'Session statistics','READY canonical Session projections',data.knownCurrent
+      ?'Known current Session — saved accepted hands so far; complete observation not implied'
+      :'Selected saved Session — retained accepted hands only; complete observation not implied',
+      session.sessionId,session.provider||'',session.host||'',session.gameId||'',time(session.firstCapturedAt),time(session.lastCapturedAt),session.capturedHandCount];
+    var lines=[SESSION_CSV_HEADERS.map(csvCell).join(',')];
+    data.players.forEach(function(player){
+      if(typeof player.playerId!=='string'||!player.playerId||seen.has(player.playerId)||player.originalIdType!=='string'||
+          !player.counters||!player.derived||!exactCounter(player.counters.hands))
+        throw new Error('A complete unambiguous saved Session participant population is unavailable. Reload History and retry.');
+      seen.add(player.playerId);
+      var values=prefix.concat([player.playerId,'string',player.assignedName||'',player.nickname||'',
+        player.nickname?'Latest recorded Career nickname':'',JSON.stringify({type:'string',id:player.playerId}),player.counters.hands],csvMetricValues(player));
+      lines.push(values.map(csvCell).join(','));
+    });
+    return {fileName:'pokernow-session-'+session.sessionId+'-'+stamp.replace(/[:.]/g,'-')+'.csv',text:'\ufeff'+lines.join('\r\n')+'\r\n'};
+  }
+
+  async function csvIndividual(service,id) {
+    if(typeof id!=='string'||!id||!service)throw new Error('Select a PokerNow player with saved Career data.');
+    if(['careerDashboardStats','careerStats','readPlayerAssignedName'].some(function(method){return typeof service[method]!=='function';}))
+      throw new Error('Career export service is unavailable. Reload the table and try again.');
+    var values=await Promise.all([
+      service.careerDashboardStats(id,{position:null,situation:'overall',tableSize:'all',opponentMode:'overall',selfPlayerId:null}),
+      service.careerStats(id),service.readPlayerAssignedName(id)
+    ]);
+    var dashboard=values[0],player=values[1],names=values[2];
+    if(!dashboard||!dashboard.core||!dashboard.core.counters||dashboard.core.playerId!==id||!player||!player.counters||player.playerId!==id||
+       !names||!Number.isSafeInteger(names.identityRevision)||!Array.isArray(names.players))
+      throw new Error('Current Career data is unavailable. Reload Career and try again.');
+    if(Aggregator.COUNTER_FIELDS.some(function(key){return dashboard.core.counters[key]!==player.counters[key];}))
+      throw new Error('Career changed while preparing the export. Try again.');
+    var assigned=names.players.find(function(row){return row.playerId===id;});
+    return {view:'Individual',playerId:id,assignedName:assigned&&assigned.assignedName||'',nickname:player.latestDisplayName||'',stats:dashboard.core};
+  }
+  async function csvAllIndividuals(service) {
+    if (!service) throw new Error('Saved Career accounts are unavailable.');
+    async function revision() {
+      var state = await service.careerSessionProjectionState();
+      if (!state || typeof state.ledgerRevision !== 'string' || !state.ledgerRevision ||
+          typeof state.careerGeneration !== 'string' || !state.careerGeneration)
+        throw new Error('A stable Career revision is unavailable. Try again after history loads.');
+      return JSON.stringify([state.careerGeneration, state.ledgerRevision]);
+    }
+    var baseline = await revision();
+    var summaries = await service.careerPlayerSummaries();
+    if (!Array.isArray(summaries)) throw new Error('Saved account list unavailable.');
+    var ids = summaries.filter(function (row) { return row && row.handsAvailable !== false && exactCounter(row.hands) && row.hands > 0; })
+      .map(function (row) { return row.playerId; });
+    if (!ids.length || ids.some(function (id) { return typeof id !== 'string' || !id; }) || new Set(ids).size !== ids.length)
+      throw new Error('No valid, distinct saved accounts to export.');
+    var names = await service.readPlayerAssignedName(ids[0]);
+    if (!names || !Number.isSafeInteger(names.identityRevision)) throw new Error('Account names are unavailable.');
+    var rows = [];
+    for (var id of ids) rows.push(await csvIndividual(service, id));
+    return { rows: rows, verify: async function () {
+      var currentNames = await service.readPlayerAssignedName(ids[0]);
+      if (!currentNames || currentNames.identityRevision !== names.identityRevision || await revision() !== baseline)
+        throw new Error('Career or account names changed during export. Try again.');
+    } };
+  }
+
+  function csvSerializeIndividuals(rows, at) {
+    var header = '\ufeff' + CSV_HEADERS.map(csvCell).join(',') + '\r\n';
+    var body = rows.map(function (row) { return csvSerialize(row, at).text.slice(header.length); }).join('');
+    return { fileName: 'pokernow-all-individual-career-' + new Date(at).toISOString().replace(/[:.]/g, '-') + '.csv', text: header + body };
+  }
+
+  function csvDownload(file,env) {
+    var anchor,href;
+    try {
+      href=env.URL.createObjectURL(new env.Blob([file.text],{type:'text/csv;charset=utf-8'}));
+      anchor=env.document.createElement('a');anchor.href=href;anchor.download=file.fileName;anchor.style.display='none';
+      env.document.documentElement.appendChild(anchor);anchor.click();
+    } finally { if(anchor)anchor.remove();if(href)env.URL.revokeObjectURL(href); }
+  }
+  function csvAction(options) {
+    var busy=false;
+    return Object.freeze({get busy(){return busy;},run:async function(selection){
+      if(busy)return false;
+      busy=true;options.report(true,options.preparing||'Preparing overall cumulative Career CSV…',selection);
+      try {
+        var data=await options.prepare(selection);
+        if(!options.current(selection))throw new Error(options.selectionError||'Selection changed. Select Career and export again.');
+        var file=(options.serialize||csvSerialize)(data,options.now?options.now():Date.now());
+        if(options.validate)await options.validate(data,selection);
+        // No await between the final fence/selection check and download.
+        if(!options.current(selection))throw new Error('Selection changed. Select Career and export again.');
+        options.commit(file);
+        options.report(false,'CSV download requested. Analysis CSV — cannot restore extension data.',selection);
+        return true;
+      } catch(error){options.report(false,error.message||'Career CSV unavailable. Reload Career and try again.',selection);return false;}
+      finally{busy=false;}
+    }});
+  }
+  var careerCsv=Object.freeze({sessionHeaders:SESSION_CSV_HEADERS,serializeSession:csvSession,headers:CSV_HEADERS,serialize:csvSerialize,individual:csvIndividual,allIndividuals:csvAllIndividuals,serializeIndividuals:csvSerializeIndividuals,download:csvDownload,createAction:csvAction});
+
+  return Object.freeze({ careerCsv:careerCsv, renderNative:renderNative,PROFILE_ORDER: PROFILE_ORDER, POSITION_OPTIONS: POSITION_OPTIONS, SITUATION_OPTIONS: SITUATION_OPTIONS, TABLE_SIZE_OPTIONS: TABLE_SIZE_OPTIONS, RECENT_WINDOW_OPTIONS: RECENT_WINDOW_OPTIONS, CORE_IDS: CORE_IDS, RELATIONAL_IDS: RELATIONAL_IDS, TREND_IDS: TREND_IDS, CAREER_CONTEXT_POLICY: CAREER_CONTEXT_POLICY, createGeometryController: createGeometryController, careerProfile: careerProfile, fromSession: fromSession, fromCareer: fromCareer, fromCounterResult: fromCounterResult, selectTrendWindow: selectTrendWindow, trendDelta: trendDelta, careerRevisionsMatch: careerRevisionsMatch, requestMatches: requestMatches, trendDetailPage: trendDetailPage, sessionTrendChart: sessionTrendChart, sessionTrendDetails: sessionTrendDetails, render: render, percentageText: percentageText, afText: afText, careerMetricText: careerMetricText });
 });

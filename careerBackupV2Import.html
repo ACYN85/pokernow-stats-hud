@@ -1,15 +1,17 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Career Backup v2 — Replace or Merge</title><link rel="stylesheet" href="careerBackupV2Transfer.css"></head>
-<body><main><h1>Backup v2 — Replace or Merge</h1>
+<body><main><h1>Career history only — import Backup v2</h1>
 <p>Replace replaces your entire Career history. Merge combines compatible histories and rejects conflicts instead of overwriting them. Export, Replace, and Merge are certified through 150,000 physical records. Backup v1 remains available separately in Settings within its existing limits.</p>
+<section class="coverage"><p><strong>Includes:</strong> Saved Career history and historical Session references.</p><p><strong>Excludes:</strong> Linked accounts, assigned names, player notes, current live Session state, global Settings and preferences. Existing local names, associations, notes and preferences are kept; they are not recovered from this file. Existing links may require fresh validation after Career changes.</p><p>Use this page for Backup v2 only. Import older Backup v1 files in table Settings; use Person + Career Backup for its own files. Invalid, incomplete or conflicting files are refused.</p></section>
+<p><strong>Merge</strong> adds compatible history and preserves live Sessions. <strong>Replace</strong> replaces all current Career history and can remove newer hands. After Career commits, only the selected live Session is reset; other games keep their Sessions. Historical Session references in Career do not restore a live Session.</p>
 <label>Import mode <select id="mode"><option value="replace">Replace Career</option><option value="merge">Merge compatible histories</option></select></label>
 <p>Keep this page open. An interrupted import before publication applies no Career changes. A new attempt safely restarts inactive staging.</p>
-<label>Current PokerNow Session to reset after successful Replace <select id="session"><option value="">No open game</option></select></label>
+<label>Current PokerNow Session to reset after successful Replace <select id="session"><option value="">No Session selected</option></select></label>
 <div class="actions"><label>Choose Backup v2 <input id="file" type="file" accept=".gz,.jsonl"></label><button id="cancel" disabled>Cancel import</button></div>
 <p id="status" role="status" aria-live="polite">Select a Backup v2 file.</p><dl id="progress"></dl>
 <div id="confirmation" hidden class="warning"><div id="replace-confirmation"><strong>Replace current Career?</strong>
-<p>The imported Backup v2 will become the complete Career authority. Current live Career changes since import started may force a retry. Successful publication resets the selected live Session afterward. If Session persistence fails, the imported Career remains committed and the failure is reported.</p>
+<p>The imported Backup v2 will replace all current Career history, including removal of current hands absent from the file. Current live Career changes since import started may force a retry. Successful publication resets the selected live Session afterward. If Session persistence fails, the imported Career remains committed and the failure is reported.</p>
 <p>I confirm that the current Career will be replaced by this imported Backup v2.</p></div>
 <div id="merge-confirmation" hidden><strong>Merge current and imported Career?</strong>
 <p>Both physical histories will be combined. Exact complete-record duplicates are deduplicated. Conflicts reject the import instead of overwriting either source. Current live Career changes during Merge may force a retry. Your live Session is preserved. An exact unchanged union avoids publication.</p></div>

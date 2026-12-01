@@ -451,8 +451,16 @@
     return counts;
   }
   function timeCoverage(active) {
-    var times = active.map(handTime).filter(function (value) { return value !== null; });
-    return { startedAt: times.length ? Math.min.apply(null, times) : null, endedAt: times.length ? Math.max.apply(null, times) : null, undatedHandCount: active.length - times.length };
+    var coverage = { startedAt: null, endedAt: null, undatedHandCount: 0 };
+    for (var record of active) {
+      var time = handTime(record);
+      if (time === null) coverage.undatedHandCount++;
+      else {
+        if (coverage.startedAt === null || time < coverage.startedAt) coverage.startedAt = time;
+        if (coverage.endedAt === null || time > coverage.endedAt) coverage.endedAt = time;
+      }
+    }
+    return coverage;
   }
   function publicStatResult(value) {
     // The established AF derivation can be Infinity when calls are zero. JSON
@@ -1289,6 +1297,8 @@
       try { return await operation; } finally { if (trendPending.get(cacheKey) === operation) trendPending.delete(cacheKey); }
     }
     return {
+      getCareerSessionCsv: function () { return Promise.reject(new Error('Session CSV requires READY native Session projections; no raw-history fallback is permitted.')); },
+      validateCareerSessionCsv: function () { return Promise.reject(new Error('Session CSV requires READY native Session projections.')); },
       backend: 'memory-indexed-test-double', migration: clone(plan), append: append, careerStats: stats,
       careerStatsFiltered: async function (playerId, filters) { await ensurePlayerSummaries(); return Promise.resolve(FilteredStats.careerStatsFiltered(recordsForPlayer(playerId), playerId, filters)); },
       careerDashboardStats: careerDashboardStats,
@@ -2240,6 +2250,96 @@
     });
   }
 
+
+  // READY-only, all-player Session snapshot. The caller supplies the existing
+  // routed readonly transaction; no records, rebuild, repair or identity writer.
+  function readSessionCsvTransaction(tx, requestedId, expectedFence, resolve, reject) {
+    var output, state, canonical = null, players = [], seen = new Set(), remaining = 5;
+    var sessionId = requiredHistoricalSessionId(requestedId);
+    function unavailable(message) { var error = new Error(message); error.code = 'SESSION_CSV_UNAVAILABLE'; return error; }
+    function fail(error) { try { tx.abort(); } catch (_) {} reject(error); }
+    function guard(fn) { return function () { try { fn(); } catch (error) { fail(error); } }; }
+    function fence(participantCount) { return { version: 1, sessionId: sessionId, bank: tx.route.bank,
+      careerGeneration: tx.route.careerGeneration, generation: state.generation, ledgerRevision: state.ledgerRevision,
+      participantCount: participantCount }; }
+    tx.oncomplete = function () { if (output) resolve(output); else reject(unavailable('Saved Session snapshot did not finish. Retry the export.')); };
+    tx.onerror = tx.onabort = function () { reject(tx.error || unavailable('Saved Session data could not be read. Reload History and retry.')); };
+    var request = tx.objectStore(STORE_METADATA).get(SESSION_PROJECTION_STATE_KEY);
+    request.onsuccess = guard(function () {
+      state = request.result;
+      if (!validProjectionReadState(state) || state.careerGeneration !== tx.route.careerGeneration || state.ledgerRevision !== tx.route.ledgerRevision)
+        throw unavailable('Saved Session projections are not ready. Let saved history finish updating, then retry.');
+      if (expectedFence && (Object.keys(expectedFence).length !== 7 || expectedFence.version !== 1 ||
+          !Number.isSafeInteger(expectedFence.participantCount) || expectedFence.participantCount < 1 ||
+          canonicalJson(expectedFence) !== canonicalJson(fence(expectedFence.participantCount))))
+        throw unavailable('Saved Session data changed. Reload this Session and export again.');
+      var store = tx.objectStore(STORE_SESSION_PROJECTIONS), index = store.index('sessionId');
+      ['canonical', 'player', 'unassigned'].forEach(function (kind) {
+        var count = store.count(IDBKeyRange.bound([kind], [kind, []]));
+        count.onsuccess = guard(function () {
+          if (count.result !== state.counts[kind]) throw unavailable('Saved Session projections are incomplete. Reload History and retry; do not use a partial export.');
+          complete();
+        });
+      });
+      // Check index population as well as primary rows: a missing participant
+      // index entry must not silently shrink the selected Session's roster.
+      var count = index.count();
+      count.onsuccess = guard(function () {
+        if (count.result !== state.counts.canonical + state.counts.player + state.counts.unassigned)
+          throw unavailable('Saved Session index is incomplete. Reload History and retry.');
+        complete();
+      });
+      if (expectedFence) {
+        var selected = index.count(sessionId);
+        selected.onsuccess = guard(function () {
+          if (selected.result !== expectedFence.participantCount + 1) throw unavailable('Saved Session participants changed. Reload this Session and retry.');
+          complete();
+        });
+      } else {
+        var cursorRequest = index.openCursor(sessionId);
+        cursorRequest.onsuccess = guard(function () {
+          var cursor = cursorRequest.result;
+          if (!cursor) { complete(); return; }
+          var row = cursor.value;
+          if (!validProjectionReadRow(row, state) || row.sessionId !== sessionId)
+            throw unavailable('Saved Session contains unsupported projection data. Reload History and retry.');
+          if (row.kind === 'canonical') {
+            if (canonical || !Number.isSafeInteger(row.handCount) || typeof row.namespace.host !== 'string' || typeof row.namespace.gameId !== 'string')
+              throw unavailable('The saved Session identifier or table provenance is unsupported.');
+            canonical = row; cursor.continue(); return;
+          }
+          if (row.kind !== 'player' || row.playerHandCount !== row.catalogHandCount || row.playerHandCount < 1 ||
+              seen.has(row.playerId) || !Aggregator.COUNTER_FIELDS.every(function (key) { return Number.isSafeInteger(row.counters[key]); }))
+            throw unavailable('A complete, unambiguous saved participant roster is unavailable. Reload History and retry.');
+          requiredSessionPlayerId(row.playerId); seen.add(row.playerId);
+          var player = { playerId: row.playerId, originalIdType: 'string', nickname: '',
+            playerHandCount: row.playerHandCount, counters: clone(row.counters), derived: Aggregator.deriveCounters(row.counters) };
+          players.push(player);
+          // Maintained summary metadata only; never reconstruct a player's history
+          // to find a nickname, and never use its Career counters for Session stats.
+          var head = tx.objectStore(STORE_PLAYER_HEADS).get(row.playerId);
+          head.onsuccess = guard(function () {
+            if (head.result && validSummaryHead(head.result) && head.result.playerId === row.playerId && head.result.summary)
+              player.nickname = head.result.summary.latestDisplayName;
+            cursor.continue();
+          });
+        });
+      }
+      function complete() {
+        if (--remaining) return;
+        if (expectedFence) { output = { valid: true, fence: fence(expectedFence.participantCount) }; return; }
+        if (!canonical || !players.length || players.some(function (player) { return player.playerHandCount > canonical.handCount; }))
+          throw unavailable('This canonical saved Session or its complete participant population is unavailable. Reload History and retry.');
+        players.sort(function (a, b) { return a.playerId < b.playerId ? -1 : a.playerId > b.playerId ? 1 : 0; });
+        output = { session: { sessionId: sessionId, provider: canonical.namespace.provider, host: canonical.namespace.host,
+            gameId: canonical.namespace.gameId, firstCapturedAt: canonical.startedAt, lastCapturedAt: canonical.endedAt,
+            capturedHandCount: canonical.handCount }, players: players, fence: fence(players.length),
+          query: { source: 'ready-session-projections', physicalRecordsRead: 0, projectionRowsRead: players.length + 1,
+            summaryHeadReads: players.length, nativeCountRequests: 4 } };
+      }
+    });
+  }
+
   async function createIndexedService(indexedDB, saved, options) {
     if (!indexedDB || typeof indexedDB.open !== 'function') throw new TypeError('IndexedDB is unavailable');
     var db = await openDatabase(indexedDB);
@@ -2559,6 +2659,19 @@
       var state = await requestPromise(tx.objectStore(STORE_METADATA).get(SESSION_PROJECTION_STATE_KEY));
       await completion;
       return publicProjectionState(state);
+    }
+    function getCareerSessionCsv(sessionId) {
+      requiredHistoricalSessionId(sessionId);
+      return routedPromise(db, [STORE_METADATA, STORE_SESSION_PROJECTIONS, STORE_PLAYER_HEADS], 'readonly', function(tx, resolve, reject) {
+        readSessionCsvTransaction(tx, sessionId, null, resolve, reject);
+      });
+    }
+    function validateCareerSessionCsv(fence) {
+      if (!fence || typeof fence !== 'object' || Array.isArray(fence)) throw new TypeError('Saved Session export fence is required');
+      requiredHistoricalSessionId(fence.sessionId);
+      return routedPromise(db, [STORE_METADATA, STORE_SESSION_PROJECTIONS], 'readonly', function(tx, resolve, reject) {
+        readSessionCsvTransaction(tx, fence.sessionId, fence, resolve, reject);
+      });
     }
     // One adapter owns full and keyset reads. Counts, state, rows and joins are
     // validated in the same readonly snapshot; no ready boolean is cached.
@@ -3789,6 +3902,8 @@
       backfillCareerHandMemberships: backfillCareerHandMemberships,
       readCareerHandMemberships: readCareerHandMemberships,
       backfillCareerSessionProjections: backfillCareerSessionProjections,
+      getCareerSessionCsv: getCareerSessionCsv,
+      validateCareerSessionCsv: validateCareerSessionCsv,
       readCareerSessionProjections: readCareerSessionProjections,
       readCareerSessionProjectionPage: readCareerSessionProjectionPage,
       listCareerSessionsForPlayer: function (playerId) { return sessionListWithFallback(String(playerId), 'catalog'); },
@@ -3915,6 +4030,8 @@
       readAssignedNames: function () { return request('readAssignedNames'); },
       readPlayerAssignedName: function (id) { return request('readPlayerAssignedName', [id]); },
       setPlayerAssignedName: function (id, name, revision) { return request('setPlayerAssignedName', [id, name, revision]); },
+      getCareerSessionCsv: function (sessionId) { return request('getCareerSessionCsv', [sessionId]); },
+      validateCareerSessionCsv: function (fence) { return request('validateCareerSessionCsv', [fence]); },
       careerSessionProjectionState: function () { return request('careerSessionProjectionState'); },
       careerHandMembershipState: function () { return request('careerHandMembershipState'); },
       backfillCareerHandMemberships: function (options) { return request('backfillCareerHandMemberships', [options || {}]); },

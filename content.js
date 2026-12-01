@@ -1,7 +1,7 @@
 /* Shared PokerNow game-page scope contract for one Chrome execution world. */
 (function (root) {
   'use strict';
-  var PNHUD_BUILD_ID = 'v1.6.0-compatibility-20261030-final';
+  var PNHUD_BUILD_ID = 'v1.7.0-compatibility-20261130-final';
   // Set only by the explicit local compatibility-candidate assembly.
   var PNHUD_COMPATIBILITY_ONLY = true;
   var PNHUD_COMPATIBILITY_PERSON_POLICY = "manual-opaque-ledger-v1";
@@ -69,10 +69,56 @@
   var PNHUD_BUILD_ID = globalThis.PokerNowRuntimeScope && globalThis.PokerNowRuntimeScope.buildId || 'unavailable';
   var PNHUD_EXTENSION_ID = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id || 'unavailable';
   var runtimeScopeFallbackActive = false;
+  // The optional module is loaded only by a diagnostic DEV package, never by
+  // the production manifest. Diagnostic DEV capture starts automatically.
+  var sourceFlightRecorder = globalThis.PokerSourceFlightRecorder &&
+    globalThis.PokerNowRuntimeScope && globalThis.PokerNowRuntimeScope.compatibilityOnly === true &&
+    /DEV VERSION/.test(chrome.runtime.getManifest().name)
+    ? globalThis.PokerSourceFlightRecorder.create(PNHUD_BUILD_ID) : null;
+  var sourceDiagnosticLifecycle = null;
+  if (sourceFlightRecorder && globalThis.PokerSourceDiagnosticRetention) {
+    try { sourceDiagnosticLifecycle = globalThis.PokerSourceDiagnosticRetention.attach(sourceFlightRecorder); } catch (_) {}
+  }
+
+  function diagnosticAmountKind(value) {
+    if (value === undefined) return 'absent';
+    if (value === null) return 'null';
+    if (!Number.isFinite(value)) return 'other';
+    if (value === 0) return 'zero';
+    return value > 0 ? 'positive' : 'negative';
+  }
+
+  function recordSourceFlight(kind, facts) {
+    try {
+    if (!sourceFlightRecorder || !sourceFlightRecorder.active()) return;
+    sourceFlightRecorder.record(kind, Object.assign({
+      time: Date.now(), table: pokerNowGameId, session: historicalSessionId,
+      owner: handAccounting && handAccounting.activeHandId,
+      domSeats: pipelineHealth && pipelineHealth.domSeatsDiscovered,
+      mappedSeats: pipelineHealth && pipelineHealth.confirmedMappedPlayers,
+      finalizedHands: handAccounting && handAccounting.finalizedHandIds && handAccounting.finalizedHandIds.size,
+      baselineNeeded: legacySourceNeedsSnapshot, orderedBaseline: legacySourceHasOrderedBaseline
+    }, facts));
+    } catch (_) { /* Optional diagnostics never interrupt capture. */ }
+  }
+
+  function exportSourceFlight() {
+    if (!sourceFlightRecorder) return { available: false };
+    var report = sourceFlightRecorder.export();
+    var blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    var href = URL.createObjectURL(blob), anchor = document.createElement('a');
+    anchor.href = href;
+    anchor.download = 'pokernow-source-diagnostic.json';
+    (document.body || document.documentElement).appendChild(anchor);
+    anchor.click(); anchor.remove();
+    setTimeout(function () { URL.revokeObjectURL(href); }, 0);
+    return report;
+  }
 
   function preflopDebug(stage, details) {
     var debugConsole = globalThis.console;
     if (globalThis.__PNHUD_PREFLOP_DEBUG__ === true && debugConsole && typeof debugConsole.log === 'function') {
+      if (typeof details === 'function') details = details();
       debugConsole.log('[PNHUD PREFLOP DEBUG]', Object.assign({ stage: stage }, details || {}));
     }
   }
@@ -81,6 +127,8 @@
     var debugConsole = globalThis.console;
     var exporter = globalThis.PokerShowdownDiagnosticExporter;
     var enabled = globalThis.__PNHUD_SHOWDOWN_DEBUG__ === true || Boolean(exporter && typeof exporter.enabled === 'function' && exporter.enabled());
+    if (!enabled) return;
+    if (typeof details === 'function') details = details();
     if (enabled && exporter && typeof exporter.record === 'function') exporter.record(stage, details || {});
     if (enabled && debugConsole && typeof debugConsole.log === 'function') {
       debugConsole.log('[PNHUD SHOWDOWN DEBUG]', Object.assign({ stage: stage }, details || {}));
@@ -159,14 +207,14 @@
   function recordShowdownRenderedTotals(surface, playerId, playerName, stats) {
     var wtsdDefinition = PokerOverlayStats && PokerOverlayStats.STAT_CATALOG && PokerOverlayStats.STAT_CATALOG.wtsd;
     var wsdDefinition = PokerOverlayStats && PokerOverlayStats.STAT_CATALOG && PokerOverlayStats.STAT_CATALOG.wsd;
-    showdownDebug('rendered-totals', {
+    showdownDebug('rendered-totals', () => ({
       surface: surface,
       playerId: playerId === null || playerId === undefined ? null : String(playerId),
       candidateHandIds: showdownHandIdsForPlayer(playerName),
       fields: showdownCounterFields(stats),
       formattedWTSD: wtsdDefinition ? wtsdDefinition.formatValue(wtsdDefinition.getValue(stats)) : null,
       formattedWSD: wsdDefinition ? wsdDefinition.formatValue(wsdDefinition.getValue(stats)) : null
-    });
+    }));
   }
   console.log('[HUD BUILD] content ' + PNHUD_BUILD_ID, { extensionId: PNHUD_EXTENSION_ID, href: location.href });
   console.log('[HUD UI BOOT 1] content script loaded', { locationHref: location.href, hostname: location.hostname, pathname: location.pathname });
@@ -372,6 +420,7 @@
     potOddsBoardReset: 'pokerNowHudPotOddsBoardReset:' + storageNamespace,
     sessionMeta: 'pokerNowHudSessionMeta:' + storageNamespace,
     playerDashboard: 'pokerNowHudPlayerDashboard:' + storageNamespace,
+    tableWidgets: 'pokerNowHudTableWidgetsV1:' + storageNamespace,
     mode: 'pokerNowHudMode',
     displayMode: 'pokerNowHudDisplayMode',
     showOverlayBoxes: 'pokerNowHudShowOverlayBoxes',
@@ -465,6 +514,7 @@
   var backfillingFullLog = false;
   var handLogDomState = PokerHandLogDom.createState();
   var gameBreakLifecycleState = PokerGameBreakLifecycle.createState({ buildId: PNHUD_BUILD_ID, gameSessionKey: gameSessionKey });
+  var hudStatusFreshnessTimer = null;
   var hudRuntimeStatusState = PokerHudRuntimeStatus.createState({ timestamp: contentInitializedAt });
   var interruptedHandRecoveryState = PokerInterruptedHandRecovery.createState(null);
   var ownedHandReloadContinuityState = PokerOwnedHandReloadContinuity.createState(null);
@@ -492,6 +542,7 @@
   });
   var pauseDiagnosticDomObserver = null;
   var pauseDiagnosticSnapshotTimers = [];
+  var registeredSeatViewerId = null;
   var localUserPlayerId = null;
   var localUserIdentityEvidence = { playerId: null, source: null, automatic: true, verifiedAt: null, eventName: null };
   var tableOwnerPlayerId = null;
@@ -626,13 +677,13 @@
     playerDashboardState.assignedNameReady = false;
     playerDashboardState.assignedNameBusy = false;
     playerDashboardState.assignedNameDraft = assignedNameFor(id);
-    playerDashboardState.assignedNameStatus = 'Loading local name…';
+    playerDashboardState.assignedNameStatus = 'Loading assigned name…';
     if (!careerIndexedService || typeof careerIndexedService.readPlayerAssignedName !== 'function') {
-      playerDashboardState.assignedNameStatus = 'Local name service unavailable.'; return;
+      playerDashboardState.assignedNameStatus = 'Assigned name service unavailable.'; return;
     }
     careerIndexedService.readPlayerAssignedName(id).then(function (value) {
       if (extensionCleanedUp || token !== assignedNameEditorToken || !playerDashboardState.open || playerDashboardState.playerId !== id) return;
-      if (!publishAssignedNames(value)) throw new Error('Local name response unavailable');
+      if (!publishAssignedNames(value)) throw new Error('Assigned name response unavailable');
       playerDashboardState.assignedNameRevision = value.identityRevision;
       playerDashboardState.assignedNameDraft = assignedNameFor(id);
       playerDashboardState.assignedNameReady = true;
@@ -640,7 +691,7 @@
       renderPlayerDashboard();
     }).catch(function (error) {
       if (token !== assignedNameEditorToken || !playerDashboardState.open || playerDashboardState.playerId !== id) return;
-      playerDashboardState.assignedNameStatus = error.message || 'Local name unavailable.';
+      playerDashboardState.assignedNameStatus = error.message || 'Assigned name unavailable.';
       renderPlayerDashboard();
     });
   }
@@ -660,13 +711,13 @@
       playerDashboardState.assignedNameRevision = value.identityRevision;
       playerDashboardState.assignedNameDraft = assignedNameFor(id);
       playerDashboardState.assignedNameBusy = false;
-      playerDashboardState.assignedNameStatus = clear || !assignedNameFor(id) ? 'Name cleared.' : 'Name saved.';
+      playerDashboardState.assignedNameStatus = clear || !assignedNameFor(id) ? 'Assigned name removed.' : 'Assigned name saved.';
       renderPlayerDashboard('.pnhud-assigned-name-input');
     }).catch(function (error) {
       if (token !== assignedNameEditorToken || !playerDashboardState.open || playerDashboardState.playerId !== id) return;
       if (error.code !== 'IDENTITY_REVISION_CONFLICT') {
         playerDashboardState.assignedNameBusy = false;
-        playerDashboardState.assignedNameStatus = error.message || 'Name could not be saved.';
+        playerDashboardState.assignedNameStatus = error.code === 'IDENTITY_INVALID_NAME' ? 'Use an assigned name of at most 200 characters, without control characters.' : error.message || 'Assigned name could not be saved.';
         renderPlayerDashboard('.pnhud-assigned-name-input'); return;
       }
       return careerIndexedService.readPlayerAssignedName(id).then(function (value) {
@@ -706,8 +757,16 @@
     defer: function (callback) { setTimeout(callback, 0); }
   });
   var counterRegressionDiagnostics = [];
+  var immutableSessionEvents = new WeakSet();
   var authoritativePersistenceQueue = PokerStats.createSerializedPersistenceQueue(writeAuthoritativeStorageSnapshot, Object.assign({ initialRevision: 0, maxHistory: 50 },
-    sessionProducerProtocolClient ? { admit: sessionProducerProtocolClient.prepareQueue, queued: sessionProducerProtocolClient.queued } : {}));
+    sessionProducerProtocolClient ? { admit: sessionProducerProtocolClient.prepareQueue, queued: sessionProducerProtocolClient.queued } : {
+    captureSnapshot: captureCompatibilitySessionSnapshot,
+    dispatchSnapshot: function (snapshot) {
+      // The compatibility writer only adds top-level keys. Chrome captures
+      // the serialized values at set(), so the queue's detached values can
+      // also supply the next coalesced payload.
+      return Object.assign({}, snapshot);
+    } }));
   var sessionResetInProgress = false;
   var playerProfileShadowState = PokerPlayerProfileShadowStore.createState({
     maxPlayers: 200,
@@ -741,9 +800,12 @@
   var websocketStatsSourceAvailable = false;
   var fullLogDisplaySourceAvailable = false;
   var previousGcSnapshot = null;
+  var sourceSocketForSnapshot = new WeakMap();
   var legacyRejectedSourceHand = null;
   var legacySourceNeedsSnapshot = false;
+  var legacySourceHasOrderedBaseline = false;
   var legacyReliabilityNotice = '';
+  var initialExcludedHandId = null;
   var socketPlayerNames = new Map();
   var socketGameContext = { handId: null, street: null };
   var socketHandSignatures = new Set();
@@ -907,6 +969,10 @@
   var seatDiscoveryTimer = null;
   var seatDiscoveryPendingSince = null;
   var nativePanelOcclusionFrame = null;
+  var potOddsNativePanelSurfaces = [];
+  var nativePanelResizeObserver = null;
+  var nativePanelScrollListener = null;
+  var observedNativePanelElements = [];
   var nativePanelClipSvg = null;
   var nativePanelLayeringDiagnostics = [];
   var lastNativePanelLayeringSignature = '';
@@ -977,6 +1043,16 @@
     lastPreferenceChangeSource: 'startup-default'
   };
   var hudUiPreferences = Object.assign({}, PokerHudSettings.DEFAULTS);
+  var tableWidgets = null;
+  function refreshWidgetSettings() {
+    if (!hudUiPreferences.settingsOpen || hudUiPreferences.selectedSettingsSection !== 'widgets') return;
+    var focused = document.activeElement, data = focused && focused.dataset || {};
+    var selector = data.tableWidget ? '[data-table-widget="' + data.tableWidget + '"][data-widget-field="' + data.widgetField + '"]' :
+      data.widgetReset ? '[data-widget-reset="' + data.widgetReset + '"]' : null;
+    renderSettingsPanel();
+    var next = selector && settingsPanel && settingsPanel.querySelector(selector);
+    if (next) next.focus();
+  }
   var potOddsDecision = PokerPotOdds.resolve({ enabled: true, localPlayerId: null });
   potOddsPresentation = derivePotOddsPresentation(potOddsDecision, null, { enabled: hudUiPreferences.showPotOdds, transitioning: false });
   heroPotOddsDecisionFingerprint = potOddsPresentationFingerprint(potOddsPresentation);
@@ -1070,6 +1146,7 @@
   var processedFrameFingerprints = PokerRuntimeBounds.createFifoSet(1000);
   var initializationReplayActive = false;
   var currentSocketFrameContext = null;
+  var hudStatusSocket = null;
   var firstIncomingRegisteredSeen = false;
   var recentWalkBlindSamples = [];
   var recentWalkDiagnosticTransportPackets = [];
@@ -1127,6 +1204,7 @@
   }
 
   function showEarlyBootBadge(text, failure) {
+    if (!failure) { console.log('[HUD UI BOOT]', String(text || '')); return; }
     if (failure && runtimeScopeFallbackActive && /packaging warning/i.test(String(text || ''))) return;
     if (failure || !earlyBootBadgeState.failure) earlyBootBadgeState = { text: String(text || ''), failure: Boolean(failure) };
     function mountOrUpdate() {
@@ -1176,34 +1254,14 @@
     return payload;
   }
 
-  function installBootstrapBadge() {
-    function mount() {
-      if (extensionCleanedUp) return;
-      if (firstRenderCompleted || document.getElementById(bootstrapBadgeId)) {
-        removeBootstrapBadgeAfterMount();
-        return;
-      }
-      if (!document.body) {
-        setTimeout(mount, 25);
-        return;
-      }
-      var badge = document.createElement('div');
-      badge.id = bootstrapBadgeId;
-      badge.textContent = 'PokerNow HUD UI bootstrap reached';
-      badge.style.cssText = 'position:fixed;top:8px;left:8px;z-index:2147483647;padding:7px 10px;border:1px solid #5eead4;border-radius:5px;color:#ecfdf5;background:#052e2b;font:700 11px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;pointer-events:none';
-      document.body.appendChild(badge);
-      console.log('[HUD UI ROOT] created', { rootId: bootstrapBadgeId, parent: 'BODY', locationHref: location.href });
-      if (firstRenderCompleted) removeBootstrapBadgeAfterMount();
-    }
-    mount();
-  }
+  function installBootstrapBadge() { console.log('[HUD UI BOOT] mounting interface'); }
 
   function removeBootstrapBadgeAfterMount() {
     var badge = document.getElementById(bootstrapBadgeId);
     var detailsRoot = document.getElementById(detailsRootId);
     var overlayRoot = document.getElementById(overlayRootId);
     var toggleRoot = document.getElementById(toggleRootId);
-    if (!firstRenderCompleted || earlyBootBadgeState.failure || !badge || badge.dataset.pnhudBootFailure === 'true' || !detailsRoot || !detailsRoot.isConnected || !overlayRoot || !overlayRoot.isConnected || !toggleRoot || !toggleRoot.isConnected) return;
+    if (!firstRenderCompleted || earlyBootBadgeState.failure || !badge || badge.dataset.pnhudBootFailure === 'true' || !detailsRoot || !detailsRoot.isConnected || !overlayRoot || !overlayRoot.isConnected) return;
     badge.remove();
     console.log('[HUD UI ROOT] removed', { rootId: bootstrapBadgeId, reason: 'full HUD roots mounted successfully' });
   }
@@ -1376,7 +1434,6 @@
     };
     sessionWriterGateway.writeNonSession(update, function () {
       refreshHud();
-      renderSettingsPanel();
     });
   }
 
@@ -1402,6 +1459,7 @@
     leaderboardStatPreferences.syncWithOverlay = syncWithOverlay;
     refreshLeaderboardPreferenceDiagnostics(source || (syncWithOverlay ? 'sync-enabled' : 'sync-disabled'));
     persistLeaderboardStatPreference(source || (syncWithOverlay ? 'sync-enabled' : 'sync-disabled'));
+    renderSettingsPanel();
     return true;
   }
 
@@ -1417,37 +1475,63 @@
     update[STORAGE_KEYS.overlayStatPreferences] = normalized.preference;
     sessionWriterGateway.writeNonSession(update, function () {
       refreshHud();
-      renderSettingsPanel();
     });
     return true;
   }
 
+  var panelOpacityControls = [
+    { key: 'seatHudBackgroundOpacity', input: 'pnhud-seat-opacity', label: 'Seat HUD', root: overlayRootId, token: '--pnhud-seat-background-opacity' },
+    { key: 'hudOpacity', input: 'pnhud-settings-opacity', label: 'Leaderboard', root: detailsRootId, token: '--pnhud-hud-opacity' },
+    { key: 'dashboardBackgroundOpacity', input: 'pnhud-dashboard-opacity', label: 'Player Dashboard', root: playerDashboardId, token: '--pnhud-dashboard-background-opacity' },
+    { key: 'settingsBackgroundOpacity', input: 'pnhud-settings-panel-opacity', label: 'Settings', root: settingsPanelId, token: '--pnhud-settings-background-opacity' }
+  ];
+
+  function applyPanelOpacity(control, value) {
+    var root = document.getElementById(control.root);
+    if (root) root.style.setProperty(control.token, String(value));
+    if (control.root === overlayRootId) {
+      var settingsRoot = document.getElementById(settingsPanelId);
+      if (settingsRoot) settingsRoot.style.setProperty(control.token, String(value));
+    }
+  }
+
+  function panelOpacityControlsHtml() {
+    return panelOpacityControls.map(function (control) {
+      var value = Math.round(hudUiPreferences[control.key] * 100);
+      return '<label class="pnhud-settings-field"><span>' + control.label + ' background opacity <output>' +
+        value + '%</output></span><input class="' + control.input +
+        '" type="range" min="75" max="100" step="1" value="' + value + '"></label>';
+    }).join('');
+  }
+
   function applyHudUiAppearance() {
-    var theme = PokerHudSettings.ACCENT_THEMES[hudUiPreferences.accentTheme] || PokerHudSettings.ACCENT_THEMES.teal;
-    [document.documentElement, document.getElementById(detailsRootId), document.getElementById(settingsPanelId), document.getElementById(trackedPlayersPanelId), document.getElementById(playerDashboardId), document.getElementById(overlayRootId), document.getElementById(potOddsRootId), document.getElementById(toggleRootId), document.getElementById(settingsLauncherId)].filter(Boolean).forEach(function (element) {
+    var oddsRoot = document.getElementById(potOddsRootId);
+    if (oddsRoot) oddsRoot.classList.toggle('pnhud-pot-odds-locked', hudUiPreferences.potOddsDraggingLocked);
+    var theme = PokerHudSettings.themeTokens(hudUiPreferences);
+    [document.getElementById('pnhud-table-widgets'), document.documentElement, document.getElementById(detailsRootId), document.getElementById(settingsPanelId), document.getElementById(trackedPlayersPanelId), document.getElementById(playerDashboardId), document.getElementById(overlayRootId), document.getElementById(potOddsRootId), document.getElementById(toggleRootId), document.getElementById(settingsLauncherId)].filter(Boolean).forEach(function (element) {
       element.style.setProperty('--pnhud-accent', theme.color);
+      element.style.setProperty('--pnhud-outer-border', theme.border);
+      if (element !== document.documentElement) {
+        element.dataset.pnhudTheme = theme.id;
+        element.dataset.pnhudLight = String(theme.light);
+      }
+      element.style.setProperty('--pnhud-panel', theme.panel || '#081613');
+      element.style.setProperty('--pnhud-foreground', theme.foreground || '#ecfdf5');
+      element.style.setProperty('--pnhud-muted', theme.muted || '#b8d4cd');
+      element.style.setProperty('--pnhud-control', theme.control || '#153d33');
+      element.style.setProperty('--pnhud-on-accent', theme.onAccent || '#052e2b');
     });
     var detailsRoot = document.getElementById(detailsRootId);
     if (detailsRoot) {
-      var preset = PokerHudSettings.SIZE_PRESETS[hudUiPreferences.hudSize] || PokerHudSettings.SIZE_PRESETS.default;
+      var preset = PokerHudSettings.SIZE_PRESETS.small;
       var columnCount = effectiveLeaderboardStatIds().length;
       var preferredWidth = Math.max(preset.minWidth, Math.min(preset.maxWidth, preset.baseWidth + preset.perStatWidth * columnCount));
-      detailsRoot.style.setProperty('--pnhud-hud-opacity', String(hudUiPreferences.hudOpacity));
-      detailsRoot.style.setProperty('--pnhud-surface-opacity', String(Math.max(0.04, Math.min(0.18, hudUiPreferences.hudOpacity * 0.16))));
       detailsRoot.style.setProperty('--pnhud-hud-width', preferredWidth + 'px');
       detailsRoot.dataset.pnhudLeaderboardStatCount = String(columnCount);
       detailsRoot.classList.remove('pnhud-size-small', 'pnhud-size-default', 'pnhud-size-large');
-      detailsRoot.classList.add('pnhud-size-' + hudUiPreferences.hudSize);
+      detailsRoot.classList.add('pnhud-size-small');
     }
-    var settingsRoot = document.getElementById(settingsPanelId);
-    if (settingsRoot) {
-      settingsRoot.style.setProperty('--pnhud-settings-background-opacity', String(hudUiPreferences.settingsBackgroundOpacity));
-      settingsRoot.style.setProperty('--pnhud-settings-surface-opacity', String(Math.max(0.1, Math.min(0.34, hudUiPreferences.settingsBackgroundOpacity * 0.34))));
-    }
-    var trackedPlayersRoot = document.getElementById(trackedPlayersPanelId);
-    if (trackedPlayersRoot) trackedPlayersRoot.style.setProperty('--pnhud-settings-background-opacity', String(hudUiPreferences.settingsBackgroundOpacity));
-    var dashboardRoot = document.getElementById(playerDashboardId);
-    if (dashboardRoot) dashboardRoot.style.setProperty('--pnhud-dashboard-background-opacity', String(hudUiPreferences.dashboardBackgroundOpacity));
+    panelOpacityControls.forEach(function (control) { applyPanelOpacity(control, hudUiPreferences[control.key]); });
     settingsUiDiagnostics.activeAccentTheme = hudUiPreferences.accentTheme;
     settingsUiDiagnostics.hudOpacity = hudUiPreferences.hudOpacity;
     settingsUiDiagnostics.settingsBackgroundOpacity = hudUiPreferences.settingsBackgroundOpacity;
@@ -1478,6 +1562,7 @@
       });
     }
     hudUiPreferences = normalized.value;
+    if (hudUiPreferences.potOddsDraggingLocked && activePotOddsDrag) finishPotOddsDrag(null, true);
     if (previousPresentationEnabled !== (seatOverlaysVisible() || leaderboardVisible())) scheduleHeroPotOddsRender('HUD display visibility changed');
     if (previousLeaderboardSource !== hudUiPreferences.leaderboardStatSource || previousLeaderboardEnabled !== hudUiPreferences.leaderboardEnabled) invalidateLeaderboardCareerRequest();
     settingsUiDiagnostics.settingsPanelOpen = hudUiPreferences.settingsOpen;
@@ -1538,14 +1623,14 @@
       previousHandId: previousGcSnapshot ? findHandIdentifier(previousGcSnapshot) : null,
       activeHand: handAccounting ? cloneJson(PokerHandFinalization.activeHand(handAccounting)) : null
     });
-    chrome.storage.local.get(keysToRead, restoreSaved);
+    var indexedCareerBackendAvailable = Boolean(globalThis.PokerCareerIndexedStore && chrome.runtime && typeof chrome.runtime.sendMessage === 'function');
+    chrome.storage.local.get(indexedCareerBackendAvailable ? keysToRead : null, restoreSaved);
     function restoreSaved(saved) {
       legacyLeaderboardRange = saved[STORAGE_KEYS.mode] === 'allTime' ? 'allTime' : 'session';
       if (!ownsRuntimeController()) return;
       var savedDashboard = saved[STORAGE_KEYS.playerDashboard];
       pendingPlayerDashboardRestore = savedDashboard && savedDashboard.open === true
         ? { playerId: PokerPlayerNotesStore.stableId(savedDashboard.playerId), mode: validPersistedPlayerDashboardMode(savedDashboard.mode) } : null;
-      var indexedCareerBackendAvailable = Boolean(globalThis.PokerCareerIndexedStore && chrome.runtime && typeof chrome.runtime.sendMessage === 'function');
       careerStoreState = indexedCareerBackendAvailable ? null : PokerCareerContributionStore.createState(saved, { initializedAt: Date.now(), buildId: PNHUD_BUILD_ID });
       authoritativePersistenceQueue.observeRevision(saved[STORAGE_KEYS.liveRevision]);
       pipelineHealth.storageRestorationCallbackCount += 1;
@@ -1641,8 +1726,8 @@
       liveEvents = Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.live) ? update[STORAGE_KEYS.live] : (saved[STORAGE_KEYS.live] || []);
       advanceFinalizedSessionRevision('storage hydration');
       PokerSessionRuntime.observePersistedRevision(sessionPersistencePlanner, finalizedSessionRevision);
-      preflopDebug('persistence-restore', { storageKey: STORAGE_KEYS.live, restoredCounters: preflopEventSnapshots(liveEvents) });
-      showdownDebug('persistence-restore', { storageKey: STORAGE_KEYS.live, events: showdownEventSnapshots(liveEvents) });
+      preflopDebug('persistence-restore', () => ({ storageKey: STORAGE_KEYS.live, restoredCounters: preflopEventSnapshots(liveEvents) }));
+      showdownDebug('persistence-restore', () => ({ storageKey: STORAGE_KEYS.live, events: showdownEventSnapshots(liveEvents) }));
       showOverlayBoxes = Boolean(Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.showOverlayBoxes) ? update[STORAGE_KEYS.showOverlayBoxes] : saved[STORAGE_KEYS.showOverlayBoxes]);
       debugSeatIdentity = Boolean(Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.debugSeatIdentity) ? update[STORAGE_KEYS.debugSeatIdentity] : saved[STORAGE_KEYS.debugSeatIdentity]);
       showWithheldPlaceholders = Boolean(Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.showWithheldPlaceholders) ? update[STORAGE_KEYS.showWithheldPlaceholders] : saved[STORAGE_KEYS.showWithheldPlaceholders]);
@@ -1901,6 +1986,18 @@
         : null;
     }
     return Object.freeze({
+      openDiagnostics: function () {
+        if (!ownsRuntimeController()) return false;
+        diagnosticsRequested = true;
+        updateHudUiPreferences({ selectedSettingsSection: 'diagnostics' }, 'developer-console', { render: false, persist: false });
+        setSettingsOpen(true, 'developer-console');
+        renderSettingsPanel();
+        return true;
+      },
+      startSourceDiagnostic: function (options) { return sourceFlightRecorder ? sourceFlightRecorder.start(options) : { available: false }; },
+      stopSourceDiagnostic: function () { return sourceFlightRecorder ? sourceFlightRecorder.stop() : { available: false }; },
+      sourceDiagnostic: function () { return sourceFlightRecorder ? sourceFlightRecorder.export() : { available: false }; },
+      exportSourceDiagnostic: exportSourceFlight,
       careerStats: function (playerId) { return careerIndexedService ? careerIndexedService.careerStats(playerId) : careerStoreState ? PokerCareerContributionStore.playerStats(careerStoreState, playerId) : null; },
       filteredCareerStats: filteredCareer,
       positionStats: function (playerId, position) { return filteredCareer(playerId, position ? { position: position } : {}); },
@@ -2581,13 +2678,10 @@
     var identity = debugSeatIdentity ? '<span class="pnhud-seat-identity">[' + escapeHtml(String(entry.playerId || '').slice(0, 4)) + ']</span><span class="pnhud-seat-separator">&middot;</span>' : '';
     var profileChip = PokerSeatOverlay.profileChipHtml(entry.displayedProfile, entry.showPlayerProfiles, entry.profileStatSource, entry.statSource);
     var playerKey = registerTooltipPlayer(entry.playerId, entry.name, entry.stats, entry.statSource);
-    var statRows = PokerSeatOverlay.compactStatRows(entry.stats, entry.displayedStatIds, entry.opportunityStatsLayout).map(function (row) {
-      var segments = row.map(function (item) {
-        return '<span class="pnhud-seat-stat-segment">' + statTooltipTargetHtml(item.definition, item.label, playerKey, entry.statSource) + '</span>';
-      });
-      return '<span class="pnhud-seat-stat-row">' + segments.join('<span class="pnhud-seat-separator">|</span>') + '</span>';
+    var stats = PokerSeatOverlay.compactStatStripHtml(entry.stats, entry.displayedStatIds, function (item) {
+      return statTooltipTargetHtml(item.definition, item.label, playerKey, entry.statSource);
     });
-    return grip + playerName + identity + profileChip + (statRows.length ? '<span class="pnhud-seat-stats">' + statRows.join('') + '</span>' : '');
+    return grip + '<span class="pnhud-seat-labels">' + playerName + identity + profileChip + '</span>' + (stats ? '<span class="pnhud-seat-stats pnhud-seat-stat-strip">' + stats + '</span>' : '');
   }
 
   function seatOverlayHasVisibleContent(entry) {
@@ -2697,6 +2791,8 @@
     }
     var nativeName = socketPlayerNames.get(playerDashboardState.playerId) || playerDashboardState.displayName;
     var dashboardHtml = PokerPlayerDashboard.render(Object.assign({}, playerDashboardState, {
+      sessionCsvEnabled: true, sessionCsvStatus: playerDashboardState.sessionCsvStatusId === playerDashboardState.selectedHistorySessionId ? playerDashboardState.sessionCsvStatus : '',
+      careerCsvEnabled: true, careerCsvStatus: playerDashboardState.careerCsvStatusId === playerDashboardState.playerId ? playerDashboardState.careerCsvStatus : '',
       nativeName: nativeName, assignedName: assignedNameFor(playerDashboardState.playerId),
       displayName: assignedPlayerLabel(playerDashboardState.playerId, nativeName)
     }));
@@ -2802,6 +2898,100 @@
       foldToFlopCBet: query(dashboardRelationalFilters('foldToFlopCBet'))
     };
   }
+
+  function settingsSessionExportCurrent(host) {
+    return ownsRuntimeController() && !extensionCleanedUp && hudUiPreferences.settingsOpen &&
+      hudUiPreferences.selectedSettingsSection === 'career-data' && host.isConnected;
+  }
+
+  async function loadSettingsSessionExports() {
+    var host = settingsPanel.querySelector('[data-settings-session-exports]');
+    if (!host || !settingsSessionExportCurrent(host) || sessionCsvAction.busy) return;
+    var load = host.querySelector('[data-session-export-load]');
+    var status = host.querySelector('[data-settings-session-status]');
+    var picker = host.querySelector('select');
+    var download = host.querySelector('[data-settings-session-export]');
+    load.disabled = true;
+    picker.hidden = download.hidden = true;
+    status.textContent = 'Loading saved Sessions…';
+    try {
+      var rows = await careerIndexedService.listCareerSessions();
+      if (!settingsSessionExportCurrent(host)) return;
+      picker.replaceChildren();
+      rows.forEach(function (row) {
+        if (!row.sessionId || row.sessionId === historicalSessionId) return;
+        var option = document.createElement('option');
+        var at = row.endedAt ?? row.startedAt;
+        option.value = row.sessionId;
+        option.textContent = (Number.isFinite(at) ? new Date(at).toLocaleString() : 'Date unavailable') +
+          ' · ' + row.handCount + ' hands · ' + row.sessionId.slice(0, 8);
+        picker.appendChild(option);
+      });
+      picker.hidden = download.hidden = !picker.options.length;
+      status.textContent = picker.options.length ? 'Select a Session to export.' : 'No previous saved Sessions are available. The current table Session is excluded.';
+      if (!picker.hidden) picker.focus();
+    } catch (_error) {
+      if (settingsSessionExportCurrent(host)) status.textContent = 'Saved Sessions could not be loaded. Please try again.';
+    } finally { load.disabled = false; }
+  }
+
+  var sessionCsvAction = PokerPlayerDashboard.careerCsv.createAction({
+    serialize: PokerPlayerDashboard.careerCsv.serializeSession,
+    preparing: 'Preparing saved Session CSV for all recorded players…',
+    selectionError: 'Selected Session changed. Open the Session detail and export again.',
+    prepare: async function(selection) {
+      if (!careerIndexedService || typeof careerIndexedService.getCareerSessionCsv !== 'function') throw new Error('Session export service is unavailable. Reload the table and retry.');
+      var values = await Promise.all([careerIndexedService.getCareerSessionCsv(selection.sessionId), careerIndexedService.readAssignedNames()]);
+      var data = values[0], names = values[1];
+      if (!data || !data.session || data.session.sessionId !== selection.sessionId || !data.fence || data.fence.version !== 1 || data.fence.sessionId !== selection.sessionId ||
+          !Array.isArray(data.players) || data.fence.participantCount !== data.players.length ||
+          !names || !Number.isSafeInteger(names.identityRevision) || !Array.isArray(names.players))
+        throw new Error('Saved Session data or current name metadata is unavailable. Reload History and retry.');
+      var assigned = new Map(names.players.map(function(row) { return [row.playerId, row.assignedName]; }));
+      data.players = data.players.map(function(player) { return Object.assign({}, player, { assignedName: assigned.get(player.playerId) || '' }); });
+      data.knownCurrent = selection.sessionId === selection.liveSessionId;
+      return data;
+    },
+    validate: async function(data) {
+      var receipt = await careerIndexedService.validateCareerSessionCsv(data.fence);
+      if (!receipt || receipt.valid !== true || JSON.stringify(receipt.fence) !== JSON.stringify(data.fence))
+        throw new Error('Saved Session data changed. Reload the Session and export again.');
+    },
+    current: function(selection) {
+      if (selection.settingsHost) return settingsSessionExportCurrent(selection.settingsHost) &&
+        selection.sessionId !== historicalSessionId && historicalSessionId === selection.liveSessionId &&
+        selection.settingsHost.querySelector('select').value === selection.sessionId;
+      return ownsRuntimeController() && !extensionCleanedUp && playerDashboardState.open &&
+      playerDashboardState.mode === 'history-detail' && playerDashboardState.selectedHistorySessionId === selection.sessionId &&
+      playerDashboardState.playerId === selection.playerId && playerDashboardState.requestToken === selection.token &&
+      playerDashboardState.careerMutationRevision === selection.mutationRevision && historicalSessionId === selection.liveSessionId; },
+    commit: function(file) { PokerPlayerDashboard.careerCsv.download(file, { document: document, URL: URL, Blob: Blob }); },
+    report: function(busy, message, selection) {
+      if (selection.settingsHost) {
+        var host = selection.settingsHost;
+        host.querySelector('[data-settings-session-export]').disabled = busy;
+        host.querySelector('[data-settings-session-status]').textContent = message;
+        return;
+      }
+      playerDashboardState.sessionCsvBusy = busy; playerDashboardState.sessionCsvStatusId = selection.sessionId; playerDashboardState.sessionCsvStatus = message;
+      if (playerDashboardState.open) renderPlayerDashboard(playerDashboardState.selectedHistorySessionId === selection.sessionId && playerDashboardState.requestToken === selection.token
+        ? busy ? '[data-session-csv-status]' : '[data-session-csv]' : undefined);
+    }
+  });
+
+  var individualCareerCsvAction = PokerPlayerDashboard.careerCsv.createAction({
+    prepare: function(selection) { return PokerPlayerDashboard.careerCsv.individual(careerIndexedService, selection.playerId); },
+    current: function(selection) { return ownsRuntimeController() && !extensionCleanedUp && playerDashboardState.open &&
+      playerDashboardState.mode === 'career' && playerDashboardState.playerId === selection.playerId && playerDashboardState.requestToken === selection.token; },
+    commit: function(file) { PokerPlayerDashboard.careerCsv.download(file, { document: document, URL: URL, Blob: Blob }); },
+    report: function(busy, message, selection) {
+      playerDashboardState.careerCsvBusy = busy;
+      playerDashboardState.careerCsvStatusId = selection.playerId;
+      playerDashboardState.careerCsvStatus = message;
+      if (playerDashboardState.open) renderPlayerDashboard(playerDashboardState.playerId === selection.playerId && playerDashboardState.requestToken === selection.token
+        ? busy ? '[data-career-csv-status]' : '[data-career-csv="individual"]' : undefined);
+    }
+  });
 
   function loadPlayerDashboardCareer(revisionRetry) {
     var playerId = playerDashboardState.playerId;
@@ -3554,7 +3744,30 @@
     return true;
   }
 
+  var allCareerCsvAction = PokerPlayerDashboard.careerCsv.createAction({
+    preparing: 'Preparing Career CSV for saved accounts…',
+    prepare: function () { return PokerPlayerDashboard.careerCsv.allIndividuals(careerIndexedService); },
+    serialize: function (data, at) { return PokerPlayerDashboard.careerCsv.serializeIndividuals(data.rows, at); },
+    validate: function (data) { return data.verify(); },
+    current: function (selection) {
+      return ownsRuntimeController() && hudUiPreferences.settingsOpen && hudUiPreferences.selectedSettingsSection === 'players' &&
+        trackedPlayersState.open && trackedPlayersState.requestToken === selection.token;
+    },
+    commit: function (file) { PokerPlayerDashboard.careerCsv.download(file, { document: document, URL: URL, Blob: Blob }); },
+    report: function (busy, message) {
+      trackedPlayersState.csvBusy = busy;
+      trackedPlayersState.csvStatus = message;
+      if (trackedPlayersState.open) renderTrackedPlayers(busy ? '.pnhud-tracked-csv-status' : '.pnhud-tracked-export');
+    }
+  });
+
   function handleTrackedPlayersClick(event) {
+    var exportButton = event.target.closest && event.target.closest('.pnhud-tracked-export');
+    if (exportButton) {
+      if (event.isTrusted && !exportButton.disabled && trackedPlayersState.open)
+        return allCareerCsvAction.run({ token: trackedPlayersState.requestToken });
+      return;
+    }
     if (event.target.closest && event.target.closest('.pnhud-tracked-players-retry')) return requestTrackedPlayerSummaries();
     var row = event.target.closest && event.target.closest('.pnhud-tracked-player-row');
     if (!row) return;
@@ -3635,6 +3848,19 @@
   }
 
   function handlePlayerDashboardClick(event) {
+    var sessionCsvButton = event.target.closest('[data-session-csv]');
+    if (sessionCsvButton) {
+      if (event.isTrusted === false || sessionCsvButton.disabled || !playerDashboardState.open || playerDashboardState.mode !== 'history-detail') return;
+      return sessionCsvAction.run({ sessionId: playerDashboardState.selectedHistorySessionId, playerId: playerDashboardState.playerId,
+        token: playerDashboardState.requestToken, mutationRevision: playerDashboardState.careerMutationRevision, liveSessionId: historicalSessionId });
+    }
+
+    var csvButton = event.target.closest('[data-career-csv="individual"]');
+    if (csvButton) {
+      if (event.isTrusted === false || csvButton.disabled || playerDashboardState.mode !== 'career' || !playerDashboardState.open) return;
+      return individualCareerCsvAction.run({ playerId: playerDashboardState.playerId, token: playerDashboardState.requestToken });
+    }
+
     if (runtimeScope.compatibilityOnly && globalThis.PokerNowRuntimeScope?.compatibilityPersonPolicy === 'manual-opaque-ledger-v1' && event.isTrusted && event.target.closest('[data-compatibility-person-open]')) {
       chrome.runtime.sendMessage({ type: 'PNHUD_OPEN_COMPATIBILITY_PERSONS',view:'manage' });return;
     }
@@ -3826,128 +4052,217 @@
     if (status) status.textContent = playerDashboardState.noteStatus;
   }
 
-  function overlayStatItemHtml(definition, displayed, index, count) {
-    var controls = displayed
-      ? '<span class="pnhud-stat-item-actions"><button type="button" data-stat-action="move-up" aria-label="Move ' + escapeHtml(definition.label) + ' left"' + (index === 0 ? ' disabled' : '') + '>&larr;</button><button type="button" data-stat-action="move-down" aria-label="Move ' + escapeHtml(definition.label) + ' right"' + (index === count - 1 ? ' disabled' : '') + '>&rarr;</button><button type="button" data-stat-action="disable" aria-label="Remove ' + escapeHtml(definition.label) + ' from overlay">Remove</button></span>'
-      : '<span class="pnhud-stat-item-actions"><button type="button" data-stat-action="enable" aria-label="Add ' + escapeHtml(definition.label) + ' to overlay">Add</button></span>';
-    return '<li class="pnhud-stat-item" draggable="true" data-stat-id="' + escapeHtml(definition.id) + '" data-stat-list="' + (displayed ? 'displayed' : 'available') + '"><span class="pnhud-stat-drag" aria-hidden="true">\u2630</span><span class="pnhud-stat-item-label">' + escapeHtml(definition.label) + '<small>' + escapeHtml(definition.category || 'Other') + '</small></span>' + controls + '</li>';
+  function statEditorItemHtml(definition, displayed, prefix) {
+    var label = escapeHtml(definition.label);
+    return '<li class="pnhud-stat-item" data-' + prefix + 'stat-id="' + escapeHtml(definition.id) + '">' +
+      '<button type="button" class="pnhud-stat-grip" aria-label="' + (displayed ? 'Move to Available: ' : 'Add to Displayed: ') + label +
+      '" aria-describedby="pnhud-stat-edit-help">&#8942;&#8942;</button><span class="pnhud-stat-item-label">' + label +
+      '<small>' + escapeHtml(definition.category || 'Other') + '</small></span></li>';
   }
 
   function overlayStatCustomizerHtml() {
     var displayed = PokerOverlayStats.customizableDefinitionsFor(displayedStatIds);
     var available = PokerOverlayStats.availableDefinitions(displayedStatIds);
     var groups = PokerOverlayStats.groupByCategory(available);
-    var preview = PokerOverlayStats.formatOverlay({ handsPlayed: 42, vpip: 27, pfr: 19, af: 2.3, threeBetMade: 2, threeBetOpportunities: 25, foldToThreeBet: 3, foldToThreeBetOpportunities: 6, flopCBetMade: 8, flopCBetOpportunities: 13, foldToFlopCBet: 4, foldToFlopCBetOpportunities: 9 }, displayedStatIds);
+    var sample = { handsPlayed: 42, vpip: 27, pfr: 19, af: 2.3, threeBetMade: 2, threeBetOpportunities: 25, foldToThreeBet: 3, foldToThreeBetOpportunities: 6, flopCBetMade: 8, flopCBetOpportunities: 13, foldToFlopCBet: 4, foldToFlopCBetOpportunities: 9 };
+    var record = seatOverlayController && seatOverlayController.records.values().next().value;
+    var previewEntry = record && record.entry;
+    var previewName = previewEntry ? previewEntry.assignedName || previewEntry.name : 'Player';
+    var previewProfile = previewEntry ? PokerSeatOverlay.profileChipHtml(previewEntry.displayedProfile, previewEntry.showPlayerProfiles, previewEntry.profileStatSource, previewEntry.statSource) : '';
+    var preview = PokerSeatOverlay.compactStatStripHtml(previewEntry ? previewEntry.stats : sample, displayedStatIds, function (item) {
+      return escapeHtml(item.label);
+    });
     var availableHtml = Object.keys(groups).map(function (category) {
       return '<div class="pnhud-stat-category"><h4>' + escapeHtml(category) + '</h4><ul>' + groups[category].map(function (definition, index) {
-        return overlayStatItemHtml(definition, false, index, groups[category].length);
+        return statEditorItemHtml(definition, false, '');
       }).join('') + '</ul></div>';
     }).join('');
     return '<details class="pnhud-stat-customizer"' + (overlayCustomizerOpen ? ' open' : '') + '><summary>Customize overlay</summary><div class="pnhud-stat-customizer-body">' +
       '<p>Displaying ' + displayed.length + ' ' + (displayed.length === 1 ? 'statistic' : 'statistics') + '. Fewer statistics produce a more compact overlay.</p>' +
-      '<div class="pnhud-stat-preview"><span>Live preview</span><output>' + (preview ? escapeHtml(preview) : 'No statistics selected') + '</output></div>' +
-      '<div class="pnhud-stat-lists"><section><h3>Displayed statistics</h3><p>Drag to set the left-to-right order.</p><ul class="pnhud-stat-dropzone pnhud-stat-displayed" data-stat-dropzone="displayed">' +
-      (displayed.length ? displayed.map(function (definition, index) { return overlayStatItemHtml(definition, true, index, displayed.length); }).join('') : '<li class="pnhud-stat-empty">No statistics selected</li>') +
-      '</ul></section><section><h3>Available statistics</h3><p>Drag here to disable, or use Add.</p><div class="pnhud-stat-dropzone pnhud-stat-available" data-stat-dropzone="available">' +
+      '<div class="pnhud-stat-preview"><span>Seat HUD preview</span><output class="pnhud-seat-preview">' +
+      '<span class="pnhud-overlay-grip" aria-hidden="true"><span></span></span>' +
+      '<span class="pnhud-seat-labels"><span class="pnhud-player-name">' + escapeHtml(previewName) + '</span>' + previewProfile + '</span>' +
+      (preview ? '<span class="pnhud-seat-stats pnhud-seat-stat-strip">' + preview + '</span>' : 'No statistics selected') + '</output></div>' +
+      '<div class="pnhud-stat-lists"><section><h3>Displayed statistics</h3><p id="pnhud-stat-edit-help">Drag between lists or press Enter on a handle. Alt + Up/Down reorders displayed items.</p><ul class="pnhud-stat-dropzone pnhud-stat-displayed" data-stat-dropzone="displayed">' +
+      (displayed.length ? displayed.map(function (definition, index) { return statEditorItemHtml(definition, true, ''); }).join('') : '<li class="pnhud-stat-empty">No statistics selected</li>') +
+      '</ul></section><section><h3>Available statistics</h3><p>Drop here to hide a statistic.</p><div class="pnhud-stat-dropzone pnhud-stat-available" data-stat-dropzone="available">' +
       (availableHtml || '<p class="pnhud-stat-empty">All registered statistics are displayed.</p>') +
       '</div></section></div><button type="button" class="pnhud-stat-reset">Reset to defaults</button></div></details>';
   }
 
   function bindOverlayStatCustomizer(host) {
-    var customizer = host.querySelector('.pnhud-stat-customizer');
-    if (!customizer) return;
-    customizer.addEventListener('toggle', function () { overlayCustomizerOpen = customizer.open; });
-    var dragState = null;
-    function clearInsertion() {
-      host.querySelectorAll('.pnhud-stat-insert-before, .pnhud-stat-insert-after, .pnhud-stat-drop-active').forEach(function (element) {
+    var editor = host.querySelector('.pnhud-stat-customizer');
+    if (editor) bindStatEditor(editor, '', function () { return displayedStatIds; }, updateDisplayedStatIds,
+      '.pnhud-stat-reset', PokerOverlayStats.DEFAULT_DISPLAYED_STAT_IDS, function () { overlayCustomizerOpen = editor.open; });
+  }
+
+  function bindStatEditor(editor, prefix, readIds, updateIds, resetSelector, defaults, rememberOpen) {
+    var idAttribute = 'data-' + prefix + 'stat-id';
+    var zoneAttribute = 'data-' + prefix + 'dropzone';
+    if (!prefix) zoneAttribute = 'data-stat-dropzone';
+    var itemSelector = '[' + idAttribute + ']';
+    var zoneSelector = '[' + zoneAttribute + ']';
+    var dragged = null;
+    editor.addEventListener('toggle', rememberOpen);
+    function ids() {
+      return PokerOverlayStats.customizableDefinitionsFor(readIds()).map(function (definition) { return definition.id; });
+    }
+    function edit(next, id, reason) {
+      rememberOpen();
+      if (updateIds(next, reason)) renderSettingsPanel(id ? { attribute: idAttribute, id: id } : null);
+    }
+    function clearFeedback() {
+      editor.querySelectorAll('.pnhud-stat-insert-before, .pnhud-stat-insert-after, .pnhud-stat-drop-active').forEach(function (element) {
         element.classList.remove('pnhud-stat-insert-before', 'pnhud-stat-insert-after', 'pnhud-stat-drop-active');
       });
     }
-    customizer.addEventListener('dragstart', function (event) {
-      var item = event.target.closest && event.target.closest('[data-stat-id]');
-      if (!item) return;
-      dragState = { id: item.dataset.statId, from: item.dataset.statList };
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', dragState.id);
-      item.classList.add('pnhud-stat-dragging');
-    });
-    customizer.addEventListener('dragend', function () {
-      dragState = null;
-      clearInsertion();
-      customizer.querySelectorAll('.pnhud-stat-dragging').forEach(function (item) { item.classList.remove('pnhud-stat-dragging'); });
-    });
-    customizer.addEventListener('dragover', function (event) {
-      var zone = event.target.closest && event.target.closest('[data-stat-dropzone]');
-      if (!zone || !dragState) return;
-      event.preventDefault();
-      clearInsertion();
+    function insertionAfter(event, item) {
+      var rect = item.getBoundingClientRect();
+      return event.clientY >= rect.top + rect.height / 2;
+    }
+    var blockedClick = false;
+    var scrollFrame = null;
+    function hitAt(x, y) {
+      var element = document.elementFromPoint(x, y);
+      return element && editor.contains(element) ? element : null;
+    }
+    function markTarget(hit, y) {
+      clearFeedback();
+      var zone = hit && hit.closest(zoneSelector);
+      if (!zone) return;
       zone.classList.add('pnhud-stat-drop-active');
-      if (zone.dataset.statDropzone === 'displayed') {
-        var target = event.target.closest('[data-stat-id]');
-        if (target && target.dataset.statId !== dragState.id) {
-          var rect = target.getBoundingClientRect();
-          target.classList.add(event.clientY < rect.top + rect.height / 2 ? 'pnhud-stat-insert-before' : 'pnhud-stat-insert-after');
+      var item = hit.closest(itemSelector);
+      if (zone.getAttribute(zoneAttribute) === 'displayed') {
+        if (item) item.classList.add(insertionAfter({ clientY: y }, item) ? 'pnhud-stat-insert-after' : 'pnhud-stat-insert-before');
+        else {
+          var items = zone.querySelectorAll(itemSelector);
+          if (items.length) items[items.length - 1].classList.add('pnhud-stat-insert-after');
         }
       }
-    });
-    customizer.addEventListener('drop', function (event) {
-      var zone = event.target.closest && event.target.closest('[data-stat-dropzone]');
-      if (!zone || !dragState) return;
-      event.preventDefault();
-      var dragged = dragState;
-      var next = displayedStatIds.filter(function (id) { return id !== dragged.id; });
-      if (zone.dataset.statDropzone === 'available') {
-        updateDisplayedStatIds(next, 'drag-disable');
-      } else {
-        var target = event.target.closest('[data-stat-id]');
-        var insertAt = next.length;
-        if (target) {
-          if (target.dataset.statId === dragged.id) {
-            insertAt = Math.min(Math.max(displayedStatIds.indexOf(dragged.id), 0), next.length);
-          } else {
-            insertAt = next.indexOf(target.dataset.statId);
-            if (target.classList.contains('pnhud-stat-insert-after')) insertAt += 1;
-            if (insertAt < 0) insertAt = next.length;
-          }
-        }
-        next.splice(insertAt, 0, dragged.id);
-        updateDisplayedStatIds(next, dragged.from === 'displayed' ? 'drag-reorder' : 'drag-enable');
-      }
-      dragState = null;
-      clearInsertion();
-    });
-    customizer.addEventListener('click', function (event) {
-      var actionButton = event.target.closest && event.target.closest('[data-stat-action]');
-      if (actionButton) {
-        var item = actionButton.closest('[data-stat-id]');
-        var id = item && item.dataset.statId;
-        var index = displayedStatIds.indexOf(id);
-        var next = displayedStatIds.slice();
-        if (actionButton.dataset.statAction === 'enable' && index < 0) {
-          next.push(id);
-          updateDisplayedStatIds(next, 'button-enable');
-        } else if (actionButton.dataset.statAction === 'disable' && index >= 0) {
-          next.splice(index, 1);
-          updateDisplayedStatIds(next, 'button-disable');
-        } else if (actionButton.dataset.statAction === 'move-up' && index > 0) {
-          next.splice(index - 1, 0, next.splice(index, 1)[0]);
-          updateDisplayedStatIds(next, 'button-move');
-        } else if (actionButton.dataset.statAction === 'move-down' && index >= 0 && index < next.length - 1) {
-          next.splice(index + 1, 0, next.splice(index, 1)[0]);
-          updateDisplayedStatIds(next, 'button-move');
-        }
-      }
-      if (event.target.closest && event.target.closest('.pnhud-stat-reset')) {
-        updateDisplayedStatIds(PokerOverlayStats.DEFAULT_DISPLAYED_STAT_IDS.slice(), 'reset-defaults');
-      }
-    });
-  }
+    }
+    function beginDrag() {
+      var item = dragged.item;
+      var rect = item.getBoundingClientRect();
+      var preview = document.createElement('div');
+      preview.className = 'pnhud-stat-drag-preview';
+      preview.setAttribute('aria-hidden', 'true');
+      var label = item.querySelector('.pnhud-stat-item-label');
+      preview.appendChild(label.cloneNode(true));
+      preview.style.width = rect.width + 'px';
+      editor.appendChild(preview);
+      dragged.preview = preview;
+      dragged.grabX = dragged.startX - rect.left;
+      dragged.grabY = dragged.startY - rect.top;
+      dragged.active = true;
+      blockedClick = true;
+      item.classList.add('pnhud-stat-dragging');
+      var grip = item.querySelector('.pnhud-stat-grip');
+      grip.focus({ preventScroll: true });
+      grip.setAttribute('aria-label', 'Dragging ' + label.firstChild.textContent + '. Escape cancels.');
+      dragged.grip = grip;
+      dragged.gripLabel = dragged.label;
+      scrollFrame = requestAnimationFrame(autoScroll);
+    }
 
-  function leaderboardStatItemHtml(definition, displayed, index, count) {
-    var controls = displayed
-      ? '<span class="pnhud-stat-item-actions"><button type="button" data-leaderboard-stat-action="move-up" aria-label="Move ' + escapeHtml(definition.label) + ' left"' + (index === 0 ? ' disabled' : '') + '>&larr;</button><button type="button" data-leaderboard-stat-action="move-down" aria-label="Move ' + escapeHtml(definition.label) + ' right"' + (index === count - 1 ? ' disabled' : '') + '>&rarr;</button><button type="button" data-leaderboard-stat-action="disable">Remove</button></span>'
-      : '<span class="pnhud-stat-item-actions"><button type="button" data-leaderboard-stat-action="enable">Add</button></span>';
-    return '<li class="pnhud-stat-item" draggable="true" data-leaderboard-stat-id="' + escapeHtml(definition.id) + '" data-leaderboard-stat-list="' + (displayed ? 'displayed' : 'available') + '"><span class="pnhud-stat-drag" aria-hidden="true">\u2630</span><span class="pnhud-stat-item-label">' + escapeHtml(definition.label) + '<small>' + escapeHtml(definition.category || 'Other') + '</small></span>' + controls + '</li>';
+    function stopDrag() {
+      var state = dragged;
+      dragged = null;
+      if (scrollFrame !== null) cancelAnimationFrame(scrollFrame);
+      scrollFrame = null;
+      clearFeedback();
+      if (state && state.active) {
+        state.preview.remove();
+        state.item.classList.remove('pnhud-stat-dragging');
+        state.grip.setAttribute('aria-label', state.gripLabel);
+      }
+      if (state && state.captureTarget.hasPointerCapture(state.pointerId)) state.captureTarget.releasePointerCapture(state.pointerId);
+    }
+    function autoScroll() {
+      scrollFrame = null;
+      if (!dragged || !editor.isConnected) return stopDrag();
+      var main = editor.closest('main');
+      var rect = main.getBoundingClientRect();
+      if (dragged.y > rect.top && dragged.y < rect.top + 24) main.scrollTop -= 9;
+      if (dragged.y < rect.bottom && dragged.y > rect.bottom - 24) main.scrollTop += 9;
+      markTarget(hitAt(dragged.x, dragged.y), dragged.y);
+      scrollFrame = requestAnimationFrame(autoScroll);
+    }
+    editor.addEventListener('pointerdown', function (event) {
+      var item = event.target.closest(itemSelector);
+      if (!item || dragged || event.button !== 0 || !event.isPrimary) return;
+      blockedClick = false;
+      dragged = { item: item, captureTarget: event.target, label: item.querySelector('.pnhud-stat-grip').getAttribute('aria-label'),
+        id: item.getAttribute(idAttribute), pointerId: event.pointerId, startX: event.clientX,
+        startY: event.clientY, x: event.clientX, y: event.clientY, active: false };
+      event.target.setPointerCapture(event.pointerId);
+    });
+    editor.addEventListener('pointermove', function (event) {
+      if (!dragged || dragged.pointerId !== event.pointerId) return;
+      if (!dragged.active) {
+        if (Math.hypot(event.clientX - dragged.startX, event.clientY - dragged.startY) < 5) return;
+        beginDrag();
+      }
+      event.preventDefault();
+      dragged.x = event.clientX;
+      dragged.y = event.clientY;
+      dragged.preview.style.transform = 'translate(' + (dragged.x - dragged.grabX) + 'px,' + (dragged.y - dragged.grabY) + 'px)';
+      markTarget(hitAt(dragged.x, dragged.y), dragged.y);
+    });
+    editor.addEventListener('pointerup', function (event) {
+      if (!dragged || dragged.pointerId !== event.pointerId) return;
+      var state = dragged;
+      var hit = state.active && hitAt(event.clientX, event.clientY);
+      var zone = hit && hit.closest(zoneSelector);
+      if (state.active) { event.preventDefault(); event.stopPropagation(); }
+      stopDrag();
+      if (!zone) return;
+      var item = hit.closest(itemSelector);
+      var targetId = item && item.getAttribute(idAttribute);
+      if (targetId === state.id && zone.getAttribute(zoneAttribute) === 'displayed') return;
+      var next = ids().filter(function (candidate) { return candidate !== state.id; });
+      if (zone.getAttribute(zoneAttribute) === 'displayed') {
+        var index = next.indexOf(targetId);
+        next.splice(index < 0 ? next.length : index + Number(insertionAfter(event, item)), 0, state.id);
+      }
+      edit(next, state.id, 'stat-drop');
+    });
+    editor.addEventListener('pointercancel', stopDrag);
+    editor.addEventListener('lostpointercapture', stopDrag);
+    function transfer(id) {
+      var next = ids();
+      if (next.includes(id)) next = next.filter(function (candidate) { return candidate !== id; });
+      else next.push(id);
+      edit(next, id, 'stat-transfer');
+    }
+    editor.addEventListener('keydown', function (event) {
+      if (dragged && dragged.active && event.key === 'Escape') { event.preventDefault(); stopDrag(); return; }
+      if (!event.target.closest('.pnhud-stat-grip')) return;
+      var id = event.target.closest(itemSelector).getAttribute(idAttribute);
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        if (!event.repeat && !dragged) transfer(id);
+        return;
+      }
+      if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      var next = ids();
+      var index = next.indexOf(id);
+      var destination = index + (event.key === 'ArrowUp' ? -1 : 1);
+      event.preventDefault();
+      if (index < 0 || destination < 0 || destination >= next.length) return;
+      next.splice(index, 1);
+      next.splice(destination, 0, id);
+      edit(next, id, 'stat-keyboard-move');
+    });
+    editor.addEventListener('click', function (event) {
+      if (blockedClick && event.detail) {
+        blockedClick = false;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (event.target.closest(resetSelector)) return edit(defaults.slice(), null, 'reset-defaults');
+      if (event.target.closest('.pnhud-stat-grip')) transfer(event.target.closest(itemSelector).getAttribute(idAttribute));
+    });
   }
 
   function leaderboardStatCustomizerHtml() {
@@ -3960,7 +4275,7 @@
     var preview = ['PLAYER'].concat(PokerLeaderboardStats.definitions(effectiveIds).map(PokerLeaderboardStats.tableLabel)).join(' | ');
     var availableHtml = Object.keys(groups).map(function (category) {
       return '<div class="pnhud-stat-category"><h4>' + escapeHtml(category) + '</h4><ul>' + groups[category].map(function (definition, index) {
-        return leaderboardStatItemHtml(definition, false, index, groups[category].length);
+        return statEditorItemHtml(definition, false, 'leaderboard-');
       }).join('') + '</ul></div>';
     }).join('');
     return '<div class="pnhud-leaderboard-customizer"><h3>Leaderboard statistics</h3>' +
@@ -3970,91 +4285,24 @@
       '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-sync-leaderboard"' + (sync ? ' checked' : '') + '> Use the same statistics and order as seat overlays</label>' +
       '<div class="pnhud-stat-preview"><span>Header preview</span><output>' + escapeHtml(preview) + '</output></div>' +
       (sync ? '<p class="pnhud-stat-sync-note">Controlled by the Seat Overlay configuration. Your independent leaderboard selection is preserved.</p>' :
-        '<details class="pnhud-leaderboard-stat-editor"' + (leaderboardCustomizerOpen ? ' open' : '') + '><summary>Customize leaderboard columns</summary><div class="pnhud-leaderboard-editor-body"><div class="pnhud-stat-lists"><section><h3>Displayed statistics</h3><p>Drag to set the left-to-right order.</p><ul class="pnhud-stat-dropzone" data-leaderboard-dropzone="displayed">' +
-        (displayed.length ? displayed.map(function (definition, index) { return leaderboardStatItemHtml(definition, true, index, displayed.length); }).join('') : '<li class="pnhud-stat-empty">Player column only</li>') +
-        '</ul></section><section><h3>Available statistics</h3><p>Drag here to disable, or use Add.</p><div class="pnhud-stat-dropzone" data-leaderboard-dropzone="available">' + (availableHtml || '<p class="pnhud-stat-empty">All registered statistics are displayed.</p>') +
+        '<details class="pnhud-leaderboard-stat-editor"' + (leaderboardCustomizerOpen ? ' open' : '') + '><summary>Customize leaderboard columns</summary><div class="pnhud-leaderboard-editor-body"><div class="pnhud-stat-lists"><section><h3>Displayed statistics</h3><p id="pnhud-stat-edit-help">Drag between lists or press Enter on a handle. Alt + Up/Down reorders displayed items.</p><ul class="pnhud-stat-dropzone" data-leaderboard-dropzone="displayed">' +
+        (displayed.length ? displayed.map(function (definition, index) { return statEditorItemHtml(definition, true, 'leaderboard-'); }).join('') : '<li class="pnhud-stat-empty">Player column only</li>') +
+        '</ul></section><section><h3>Available statistics</h3><p>Drop here to hide a statistic.</p><div class="pnhud-stat-dropzone" data-leaderboard-dropzone="available">' + (availableHtml || '<p class="pnhud-stat-empty">All registered statistics are displayed.</p>') +
         '</div></section></div><button type="button" class="pnhud-leaderboard-stat-reset">Reset leaderboard defaults</button></div></details>') + '</div>';
   }
 
   function bindLeaderboardStatCustomizer(host) {
-    var editor = host.querySelector('.pnhud-leaderboard-customizer');
-    if (!editor || leaderboardStatPreferences.syncWithOverlay) return;
-    var details = editor.querySelector('.pnhud-leaderboard-stat-editor');
-    if (details) details.addEventListener('toggle', function () { leaderboardCustomizerOpen = details.open; });
-    var dragState = null;
-    function clearInsertion() {
-      editor.querySelectorAll('.pnhud-stat-insert-before, .pnhud-stat-insert-after, .pnhud-stat-drop-active, .pnhud-stat-dragging').forEach(function (element) {
-        element.classList.remove('pnhud-stat-insert-before', 'pnhud-stat-insert-after', 'pnhud-stat-drop-active', 'pnhud-stat-dragging');
-      });
+    var editor = host.querySelector('.pnhud-leaderboard-stat-editor');
+    if (editor && !leaderboardStatPreferences.syncWithOverlay) {
+      bindStatEditor(editor, 'leaderboard-', function () { return leaderboardStatPreferences.displayedStatIds; },
+        updateLeaderboardStatIds, '.pnhud-leaderboard-stat-reset', PokerLeaderboardStats.DEFAULTS.displayedStatIds,
+        function () { leaderboardCustomizerOpen = editor.open; });
     }
-    editor.addEventListener('dragstart', function (event) {
-      var item = event.target.closest && event.target.closest('[data-leaderboard-stat-id]');
-      if (!item) return;
-      dragState = { id: item.dataset.leaderboardStatId, from: item.dataset.leaderboardStatList };
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', dragState.id);
-      item.classList.add('pnhud-stat-dragging');
-    });
-    editor.addEventListener('dragover', function (event) {
-      var zone = event.target.closest && event.target.closest('[data-leaderboard-dropzone]');
-      if (!zone || !dragState) return;
-      event.preventDefault();
-      clearInsertion();
-      zone.classList.add('pnhud-stat-drop-active');
-      if (zone.dataset.leaderboardDropzone === 'displayed') {
-        var target = event.target.closest('[data-leaderboard-stat-id]');
-        if (target && target.dataset.leaderboardStatId !== dragState.id) {
-          var rect = target.getBoundingClientRect();
-          target.classList.add(event.clientY < rect.top + rect.height / 2 ? 'pnhud-stat-insert-before' : 'pnhud-stat-insert-after');
-        }
-      }
-    });
-    editor.addEventListener('drop', function (event) {
-      var zone = event.target.closest && event.target.closest('[data-leaderboard-dropzone]');
-      if (!zone || !dragState) return;
-      event.preventDefault();
-      var dragged = dragState;
-      var current = leaderboardStatPreferences.displayedStatIds;
-      var next = current.filter(function (id) { return id !== dragged.id; });
-      if (zone.dataset.leaderboardDropzone === 'available') {
-        updateLeaderboardStatIds(next, 'drag-disable');
-      } else {
-        var target = event.target.closest('[data-leaderboard-stat-id]');
-        var insertAt = next.length;
-        if (target) {
-          if (target.dataset.leaderboardStatId === dragged.id) insertAt = Math.min(Math.max(current.indexOf(dragged.id), 0), next.length);
-          else {
-            insertAt = next.indexOf(target.dataset.leaderboardStatId);
-            if (target.classList.contains('pnhud-stat-insert-after')) insertAt += 1;
-            if (insertAt < 0) insertAt = next.length;
-          }
-        }
-        next.splice(insertAt, 0, dragged.id);
-        updateLeaderboardStatIds(next, dragged.from === 'displayed' ? 'drag-reorder' : 'drag-enable');
-      }
-      dragState = null;
-      clearInsertion();
-    });
-    editor.addEventListener('dragend', function () { dragState = null; clearInsertion(); });
-    editor.addEventListener('click', function (event) {
-      var button = event.target.closest && event.target.closest('[data-leaderboard-stat-action]');
-      if (button) {
-        var item = button.closest('[data-leaderboard-stat-id]');
-        var id = item && item.dataset.leaderboardStatId;
-        var index = leaderboardStatPreferences.displayedStatIds.indexOf(id);
-        var next = leaderboardStatPreferences.displayedStatIds.slice();
-        if (button.dataset.leaderboardStatAction === 'enable' && index < 0) { next.push(id); updateLeaderboardStatIds(next, 'button-enable'); }
-        else if (button.dataset.leaderboardStatAction === 'disable' && index >= 0) { next.splice(index, 1); updateLeaderboardStatIds(next, 'button-disable'); }
-        else if (button.dataset.leaderboardStatAction === 'move-up' && index > 0) { next.splice(index - 1, 0, next.splice(index, 1)[0]); updateLeaderboardStatIds(next, 'button-move'); }
-        else if (button.dataset.leaderboardStatAction === 'move-down' && index >= 0 && index < next.length - 1) { next.splice(index + 1, 0, next.splice(index, 1)[0]); updateLeaderboardStatIds(next, 'button-move'); }
-      }
-      if (event.target.closest && event.target.closest('.pnhud-leaderboard-stat-reset')) updateLeaderboardStatIds(PokerLeaderboardStats.DEFAULTS.displayedStatIds.slice(), 'reset-defaults');
-    });
   }
 
   function settingsNavigationHtml() {
-    var labels = { general: 'General', overlay: 'Overlay', hud: 'HUD', appearance: 'Appearance', players: 'Players', 'career-data': 'Data', diagnostics: 'Diagnostics', about: 'About' };
-    return PokerHudSettings.SECTIONS.map(function (section) {
+    var labels = { general: 'General', appearance: 'Appearance', overlay: 'Seat HUD', hud: 'Leaderboard', 'pot-odds': 'Pot Odds', widgets: 'Widgets', players: 'Players', 'career-data': 'Data & Exports', about: 'About' };
+    return Object.keys(labels).map(function (section) {
       var active = hudUiPreferences.selectedSettingsSection === section;
       return '<button type="button" class="pnhud-settings-nav-button' + (active ? ' active' : '') + '" data-settings-section="' + section + '" aria-selected="' + (active ? 'true' : 'false') + '">' + labels[section] + '</button>';
     }).join('');
@@ -4073,7 +4321,7 @@
 
   function careerDataBodyHtml() {
     careerDataUiState.sessionHandCount = handAccounting && handAccounting.finalizedHandIds ? handAccounting.finalizedHandIds.size : 0;
-    return PokerCareerDataSettings.render(careerDataUiState.info, careerDataUiState);
+    return '<details class="pnhud-backup-disclosure"' + (careerDataUiState.busy || careerDataUiState.activeFlow ? ' open' : '') + '><summary>Career backups and recovery</summary>' + PokerCareerDataSettings.render(careerDataUiState.info, careerDataUiState) + '</details>';
   }
 
   function refreshCareerDataView(preferredFocus) {
@@ -4148,7 +4396,7 @@
     }).then(function (backup) {
       return triggerCareerBackupDownload(backup);
     }).then(function (download) {
-      careerDataUiState.message = 'Career data exported as ' + download.fileName + ' (gzip compressed). Session and notes are not included.';
+      careerDataUiState.message = 'Career data exported as ' + download.fileName + ' (gzip compressed, legacy Backup v1). Linked accounts, assigned names, notes, current live Session state, Settings and preferences are not included.';
       careerDataUiState.messageKind = 'success';
     }).catch(function (error) {
       careerDataUiState.message = PokerCareerDataSettings.errorMessage(error);
@@ -4379,7 +4627,7 @@
     };
   }
 
-  function sameStringArray(left, right) {
+  function sameSessionHandSet(left, right) {
     return JSON.stringify((left || []).map(String).sort()) === JSON.stringify((right || []).map(String).sort());
   }
 
@@ -4419,7 +4667,7 @@
         careerDataUiState.busy = false;
         return;
       }
-      if (request.historicalSessionId !== historicalSessionId || !sameStringArray(request.sessionHandIds, currentSessionRemovalRequest().sessionHandIds)) throw new Error('Current Session changed while Career removal was being prepared; preview it again');
+      if (request.historicalSessionId !== historicalSessionId || !sameSessionHandSet(request.sessionHandIds, currentSessionRemovalRequest().sessionHandIds)) throw new Error('Current Session changed while Career removal was being prepared; preview it again');
       careerDataUiState.removalPreview = preview;
       careerDataUiState.message = 'Exact Session-to-Career matching completed. Review the destructive action before confirming.';
       careerDataUiState.messageKind = 'success';
@@ -4465,7 +4713,7 @@
     requireRuntimeController();
     var latestRequest = currentSessionRemovalRequest();
     if (removedRequest.historicalSessionId !== latestRequest.historicalSessionId) return Promise.reject(new Error('Current Session changed during Career removal; preview it again'));
-    if (sameStringArray(removedRequest.sessionHandIds, latestRequest.sessionHandIds)) return Promise.resolve(accumulated);
+    if (sameSessionHandSet(removedRequest.sessionHandIds, latestRequest.sessionHandIds)) return Promise.resolve(accumulated);
     // A hand may finalize while IndexedDB is committing the prior snapshot. Drain
     // its durable append, obtain a fresh digest-bound preview, and remove it too.
     // Once the final equality check succeeds, resetCurrentSession is invoked in
@@ -4476,7 +4724,7 @@
       return careerIndexedService.prepareCareerSessionRemoval(latestRequest);
     }).then(function (latePreview) {
       requireRuntimeController();
-      if (latestRequest.historicalSessionId !== historicalSessionId || !sameStringArray(latestRequest.sessionHandIds, currentSessionRemovalRequest().sessionHandIds)) {
+      if (latestRequest.historicalSessionId !== historicalSessionId || !sameSessionHandSet(latestRequest.sessionHandIds, currentSessionRemovalRequest().sessionHandIds)) {
         return removeLateFinalizedSessionHands(accumulated, removedRequest);
       }
       return careerIndexedService.removeCareerSession(latestRequest, {
@@ -4494,7 +4742,7 @@
     var preview = careerDataUiState.removalPreview; var request = careerDataUiState.removalRequest;
     var careerCommitted = false;
     if (!careerIndexedService || !preview || !request || careerDataUiState.busy) return;
-    if (request.historicalSessionId !== historicalSessionId || !sameStringArray(request.sessionHandIds, currentSessionRemovalRequest().sessionHandIds)) {
+    if (request.historicalSessionId !== historicalSessionId || !sameSessionHandSet(request.sessionHandIds, currentSessionRemovalRequest().sessionHandIds)) {
       careerDataUiState.removalPreview = null; careerDataUiState.removalRequest = null;
       careerDataUiState.message = 'Current Session changed after preview. Nothing was removed; preview the action again.';
       careerDataUiState.messageKind = 'error'; refreshCareerDataView('.pnhud-career-remove-session'); return;
@@ -4504,7 +4752,7 @@
     careerDataUiState.message = 'Atomically removing the matched Career hands...'; careerDataUiState.messageKind = 'none'; refreshCareerDataView();
     careerIndexedAppendQueue.then(function () {
       requireRuntimeController();
-      if (request.historicalSessionId !== historicalSessionId || !sameStringArray(request.sessionHandIds, currentSessionRemovalRequest().sessionHandIds)) throw new Error('Current Session changed while Career removal was waiting for pending hands; preview it again');
+      if (request.historicalSessionId !== historicalSessionId || !sameSessionHandSet(request.sessionHandIds, currentSessionRemovalRequest().sessionHandIds)) throw new Error('Current Session changed while Career removal was waiting for pending hands; preview it again');
       return careerIndexedService.removeCareerSession(request, {
         mode: 'remove-current-session', confirmed: true,
         expectedCurrentDigest: preview.currentDigest,
@@ -4542,58 +4790,88 @@
     });
   }
 
+  var diagnosticsRequested = false;
+
   function settingsSectionHtml() {
     var section = hudUiPreferences.selectedSettingsSection;
     if (section === 'general') {
-      return '<section class="pnhud-settings-section" data-settings-content="general"><h2>General</h2><p>Choose each HUD surface independently. Display mode is a synchronized convenience view.</p>' +
-        '<label class="pnhud-settings-field"><span>Display mode</span><select class="pnhud-settings-display-mode">' + displayModeOptionsHtml() + '</select></label>' +
-        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-leaderboard-visible"' + (leaderboardVisible() ? ' checked' : '') + '> Show leaderboard HUD</label></section>';
+      return '<section class="pnhud-settings-section" data-settings-content="general"><h2>General</h2><p>Choose your table displays. Hiding them does not pause tracking.</p>' +
+        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-overlays-visible"' + (seatOverlaysVisible() ? ' checked' : '') + '> Show seat HUD</label>' +
+        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-leaderboard-visible"' + (leaderboardVisible() ? ' checked' : '') + '> Show leaderboard</label><p class="pnhud-settings-help">Settings stays available at the top-left, even with both displays hidden.</p></section>';
     }
+    if (section === 'pot-odds') {
+      return '<section class="pnhud-settings-section" data-settings-content="pot-odds"><h2>Pot Odds</h2><p>Call amount and required equity when supported table data is available.</p>' +
+        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-pot-odds"' + (hudUiPreferences.showPotOdds ? ' checked' : '') + '> Show Pot Odds</label>' +
+        '<button type="button" class="pnhud-pot-odds-position-lock" aria-pressed="' + hudUiPreferences.potOddsDraggingLocked + '">' + (hudUiPreferences.potOddsDraggingLocked ? 'Unlock dragging' : 'Lock position') + '</button>' +
+        '<div class="pnhud-settings-control-row"><button type="button" class="pnhud-reset-pot-odds-position">Reset Pot Odds position</button></div><p class="pnhud-settings-help">Unlock to drag the title. Hidden with both HUD displays off.</p></section>';
+    }
+    if (section === 'widgets') return '<section class="pnhud-settings-section" data-settings-content="widgets"><h2>Widgets</h2><p>Optional table tools have their own visibility and positions.</p>' + (typeof tableWidgets !== 'undefined' && tableWidgets ? tableWidgets.settingsHtml() : '') + '</section>';
     if (section === 'overlay') {
-      return '<section class="pnhud-settings-section" data-settings-content="overlay"><h2>Seat overlays</h2>' +
-        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-overlays-visible"' + (seatOverlaysVisible() ? ' checked' : '') + '> Show Seat HUD</label>' +
-        '<fieldset class="pnhud-seat-hud-source"><legend>Seat HUD Stats</legend><label><input type="radio" name="pnhud-seat-hud-stat-source" value="session"' + (currentSeatHudStatSource() === 'session' ? ' checked' : '') + '> Session</label><label><input type="radio" name="pnhud-seat-hud-stat-source" value="career"' + (currentSeatHudStatSource() === 'career' ? ' checked' : '') + '> Career</label><p class="pnhud-settings-help">Career uses all hands currently stored in PokerNow HUD Career data. Player profile chips remain Session-based.</p></fieldset>' +
-        '<div class="pnhud-settings-control-row"><span>Positions are ' + (overlayDraggingUnlocked ? 'unlocked' : 'locked') + '</span><button type="button" class="pnhud-unlock-overlays"' + (overlayDraggingUnlocked ? ' disabled' : '') + '>Unlock dragging</button><button type="button" class="pnhud-lock-overlays"' + (!overlayDraggingUnlocked ? ' disabled' : '') + '>Lock positions</button><button type="button" class="pnhud-reset-overlays">Reset Seat HUD Positions</button></div>' +
-        '<div class="pnhud-settings-position-group"><h3>Player Dashboard position</h3><div class="pnhud-settings-control-row"><span>Page-lifetime position</span><button type="button" class="pnhud-reset-player-dashboard-position">Reset Player Dashboard Position</button></div><p class="pnhud-settings-help">Restores the responsive default position without changing Dashboard data, filters, source, notes, or size.</p></div>' +
-        '<label class="pnhud-settings-field"><span>Opportunity stats layout</span><select class="pnhud-settings-opportunity-layout"><option value="combined"' + (hudUiPreferences.opportunityStatsLayout === 'combined' ? ' selected' : '') + '>Combined</option><option value="stacked"' + (hudUiPreferences.opportunityStatsLayout === 'stacked' ? ' selected' : '') + '>Stacked</option></select></label>' +
+      return '<section class="pnhud-settings-section" data-settings-content="overlay"><h2>Seat HUD</h2><p>Choose statistics and placement for each player. Visibility controls are in General.</p><div class="pnhud-settings-group"><h3>Statistics source</h3>' +
+        '<fieldset class="pnhud-seat-hud-source"><legend>Seat HUD Stats</legend><label><input type="radio" name="pnhud-seat-hud-stat-source" value="session"' + (currentSeatHudStatSource() === 'session' ? ' checked' : '') + '> This session</label><label><input type="radio" name="pnhud-seat-hud-stat-source" value="career"' + (currentSeatHudStatSource() === 'career' ? ' checked' : '') + '> Career history</label><p class="pnhud-settings-help">Independent of leaderboard tabs; profile chips use Session data.</p></fieldset>' +
+        '</div><div class="pnhud-settings-group"><h3>Statistics and layout</h3>' +
+        overlayStatCustomizerHtml() + '</div><div class="pnhud-settings-group"><h3>Player profiles</h3>' +
         '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-player-profiles"' + (hudUiPreferences.showPlayerProfiles ? ' checked' : '') + '> Show Player Profiles</label>' +
-        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-debug-identity"' + (debugSeatIdentity ? ' checked' : '') + '> Show seat identity labels</label>' +
-        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-withheld"' + (showWithheldPlaceholders ? ' checked' : '') + '> Show withheld overlay placeholders</label>' +
-        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-anchor-boxes"' + (showOverlayBoxes ? ' checked' : '') + '> Deep debug: anchor boxes</label>' +
-        overlayStatCustomizerHtml() + '</section>';
+        '</div><div class="pnhud-settings-group"><h3>Positioning and dragging</h3>' +
+        '<div class="pnhud-settings-control-row"><span>Positions are ' + (overlayDraggingUnlocked ? 'unlocked' : 'locked') + '</span><button type="button" class="pnhud-unlock-overlays"' + (overlayDraggingUnlocked ? ' disabled' : '') + '>Unlock dragging</button><button type="button" class="pnhud-lock-overlays"' + (!overlayDraggingUnlocked ? ' disabled' : '') + '>Lock positions</button><button type="button" class="pnhud-reset-overlays">Reset all seat-overlay positions</button></div>' +
+        '</div></section>';
     }
     if (section === 'hud') {
-      return '<section class="pnhud-settings-section" data-settings-content="hud"><h2>Leaderboard HUD</h2><p>The leaderboard is intentionally compact during play. Pipeline details are available under Diagnostics.</p>' +
-        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-leaderboard-visible"' + (leaderboardVisible() ? ' checked' : '') + '> Show leaderboard</label>' +
-        '<label class="pnhud-settings-field"><span>Legacy leaderboard range</span><select class="pnhud-settings-legacy-range"><option value="session"' + (legacyLeaderboardRange === 'session' ? ' selected' : '') + '>This session</option><option value="allTime"' + (legacyLeaderboardRange === 'allTime' ? ' selected' : '') + '>Session (legacy)</option></select></label><p class="pnhud-settings-help">Both legacy ranges show Session data on live tables. Choose Career in the statistics source controls or player dashboard. Unfinished hands are excluded.</p>' +
-        '<div class="pnhud-settings-position-group"><h3>Leaderboard HUD position</h3><div class="pnhud-settings-control-row"><span>Position is ' + (leaderboardHudPosition.locked ? 'locked' : 'unlocked') + '</span><button type="button" class="pnhud-unlock-leaderboard"' + (!leaderboardHudPosition.locked ? ' disabled' : '') + '>Unlock dragging</button><button type="button" class="pnhud-lock-leaderboard"' + (leaderboardHudPosition.locked ? ' disabled' : '') + '>Lock position</button><button type="button" class="pnhud-reset-leaderboard-position">Reset position</button></div><p class="pnhud-settings-help">Drag the leaderboard using an empty part of its header while unlocked.</p></div>' +
-        '<p class="pnhud-settings-help">HUD size is controlled in Appearance. The existing top-right HUD button remains available when the leaderboard is hidden.</p>' +
-        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-pot-odds"' + (hudUiPreferences.showPotOdds ? ' checked' : '') + '> Show pot odds</label>' +
-        '<div class="pnhud-settings-position-group"><h3>Pot Odds position</h3><div class="pnhud-settings-control-row"><span>Local offset ' + escapeHtml(hudUiPreferences.potOddsOffsetX) + ' / ' + escapeHtml(hudUiPreferences.potOddsOffsetY) + '</span><button type="button" class="pnhud-reset-pot-odds-position">Reset Pot Odds Position</button></div><p class="pnhud-settings-help">Drag the POT ODDS title. The saved table-local offset is projected from the current canonical LEFT slot after zoom or resize.</p></div>' +
-        leaderboardStatCustomizerHtml() + '</section>';
+      return '<section class="pnhud-settings-section" data-settings-content="hud"><h2>Leaderboard</h2><p>Choose columns and placement; switch Session / Career using the leaderboard tabs.</p><div class="pnhud-settings-group">' +
+        leaderboardStatCustomizerHtml() + '</div>' +
+        '<div class="pnhud-settings-position-group"><h3>Leaderboard HUD position</h3><div class="pnhud-settings-control-row"><span>Position is ' + (leaderboardHudPosition.locked ? 'locked' : 'unlocked') + '</span><button type="button" class="pnhud-unlock-leaderboard"' + (!leaderboardHudPosition.locked ? ' disabled' : '') + '>Unlock dragging</button><button type="button" class="pnhud-lock-leaderboard"' + (leaderboardHudPosition.locked ? ' disabled' : '') + '>Lock position</button><button type="button" class="pnhud-reset-leaderboard-position">Reset Leaderboard position</button></div><p class="pnhud-settings-help">Drag the leaderboard using an empty part of its header while unlocked.</p></div>' +
+        '<p class="pnhud-settings-help">Visibility is in General; Settings is always at the top-left.</p>' +
+        '</section>';
     }
     if (section === 'appearance') {
-      var palette = Object.keys(PokerHudSettings.ACCENT_THEMES).map(function (id) {
-        var theme = PokerHudSettings.ACCENT_THEMES[id];
-        return '<button type="button" class="pnhud-accent-choice' + (hudUiPreferences.accentTheme === id ? ' active' : '') + '" data-accent-theme="' + id + '" aria-pressed="' + (hudUiPreferences.accentTheme === id ? 'true' : 'false') + '"><span style="background:' + theme.color + '"></span>' + theme.label + '</button>';
+      var currentTheme = PokerHudSettings.themeTokens(hudUiPreferences);
+      function palette(choices, attribute, value, selected) {
+        return Object.keys(choices).map(function (id) {
+          var choice = choices[id];
+          return '<button type="button" class="pnhud-color-choice" ' + attribute + '="' + id + '" aria-pressed="' + (selected === choice[value]) +
+            '"><span class="pnhud-color-swatch" style="--pnhud-swatch:' + choice[value] + '" aria-hidden="true"></span>' + choice.label + '</button>';
+        }).join('');
+      }
+      var outer = PokerHudSettings.ACCENT_THEMES[hudUiPreferences.accentTheme].color;
+      var presets = Object.keys(PokerHudSettings.THEME_PRESETS).map(function (id) {
+        var preset = PokerHudSettings.THEME_PRESETS[id];
+        var theme = PokerHudSettings.themeTokens(preset);
+        var selected = outer === PokerHudSettings.ACCENT_THEMES[preset.accentTheme].color && currentTheme.panel === theme.panel;
+        return '<button type="button" class="pnhud-theme-choice" data-theme-preset="' + id + '" aria-pressed="' + selected +
+          '"><span class="pnhud-theme-sample" aria-hidden="true" style="--pnhud-sample-panel:' + theme.panel +
+          ';--pnhud-sample-border:' + theme.border + ';--pnhud-sample-text:' + theme.foreground + ';--pnhud-sample-accent:' + theme.color +
+          '"><strong>Player</strong><span>VPIP 24%</span><span>PFR 18%</span></span>' + preset.label + '</button>';
       }).join('');
-      return '<section class="pnhud-settings-section" data-settings-content="appearance"><h2>Appearance</h2>' +
-        '<label class="pnhud-settings-field"><span>HUD background opacity <output class="pnhud-opacity-value">' + Math.round(hudUiPreferences.hudOpacity * 100) + '%</output></span><input class="pnhud-settings-opacity" type="range" min="10" max="100" step="1" value="' + Math.round(hudUiPreferences.hudOpacity * 100) + '"></label>' +
-        '<label class="pnhud-settings-field"><span>Settings panel background opacity <output class="pnhud-settings-panel-opacity-value">' + Math.round(hudUiPreferences.settingsBackgroundOpacity * 100) + '%</output></span><input class="pnhud-settings-panel-opacity" type="range" min="10" max="100" step="1" value="' + Math.round(hudUiPreferences.settingsBackgroundOpacity * 100) + '"></label>' +
-        '<label class="pnhud-settings-field"><span>Player dashboard background opacity <output class="pnhud-dashboard-opacity-value">' + Math.round(hudUiPreferences.dashboardBackgroundOpacity * 100) + '%</output></span><input class="pnhud-dashboard-opacity" type="range" min="10" max="100" step="1" value="' + Math.round(hudUiPreferences.dashboardBackgroundOpacity * 100) + '"></label>' +
-        '<fieldset class="pnhud-accent-palette"><legend>Accent color</legend>' + palette + '</fieldset>' +
-        '<label class="pnhud-settings-field"><span>HUD size</span><select class="pnhud-settings-hud-size"><option value="small"' + (hudUiPreferences.hudSize === 'small' ? ' selected' : '') + '>Small</option><option value="default"' + (hudUiPreferences.hudSize === 'default' ? ' selected' : '') + '>Default</option><option value="large"' + (hudUiPreferences.hudSize === 'large' ? ' selected' : '') + '>Large</option></select></label></section>';
+      return '<section class="pnhud-settings-section pnhud-appearance" data-settings-content="appearance"><h2>Appearance</h2>' +
+        '<fieldset><legend>Theme presets</legend><div class="pnhud-theme-grid">' + presets + '</div></fieldset>' +
+        '<fieldset><legend>Outer color</legend><div class="pnhud-color-grid">' + palette(PokerHudSettings.OUTER_COLORS, 'data-accent-theme', 'color', outer) + '</div></fieldset>' +
+        '<fieldset><legend>Inner background</legend><div class="pnhud-color-grid">' + palette(PokerHudSettings.PANEL_COLORS, 'data-panel-theme', 'panel', currentTheme.panel) + '</div></fieldset>' +
+        '<details class="pnhud-transparency"><summary>Transparency</summary>' + panelOpacityControlsHtml() + '</details></section>';
     }
-    if (section === 'players') return (globalThis.PokerNowRuntimeScope?.compatibilityPersonPolicy === 'manual-opaque-ledger-v1' ? '<section class="pnhud-settings-section"><h2>Linked accounts</h2><p>Group saved accounts belonging to one person. Original accounts and notes stay separate.</p><button type="button" data-compatibility-person-open="manage">Link player accounts</button></section>' : '') + '<section class="pnhud-settings-section" data-settings-content="players"><div class="pnhud-players-host"></div></section>';
+    if (section === 'players') return '<section class="pnhud-settings-section" data-settings-content="players"><h2>Players</h2>' +
+      (globalThis.PokerNowRuntimeScope?.compatibilityPersonPolicy === 'manual-opaque-ledger-v1' ? '<div class="pnhud-settings-group"><h3>Linked accounts</h3><p>Group saved accounts after reviewing their exact IDs.</p><button type="button" data-compatibility-person-open="manage">Link player accounts</button></div>' : '') +
+      '<div class="pnhud-settings-group"><h3>Tracked Players</h3><div class="pnhud-players-host"></div></div><div class="pnhud-settings-group"><h3>Player Dashboard</h3><button type="button" class="pnhud-reset-player-dashboard-position">Reset Player Dashboard position</button><p class="pnhud-settings-help">Restores its page-lifetime position; seat positions and data stay unchanged.</p></div></section>';
     if (section === 'career-data') {
-      return (globalThis.PokerNowRuntimeScope?.compatibilityPersonPolicy === 'manual-opaque-ledger-v1' ? '<p class="pnhud-settings-help">Person associations require Person + Career Backup. Legacy v1/v2 exports below are Career-only and omit associations, notes and Settings.</p><button type="button" data-compatibility-person-open="backup">Person + Career Backup</button>' : '') + '<section class="pnhud-settings-section" data-settings-content="career-data"><h2>Data</h2><p>Manage this room\'s Session and the separate durable Career database.</p><div class="pnhud-career-data-host">' + careerDataBodyHtml() + '</div></section>';
+      return '<section class="pnhud-settings-section" data-settings-content="career-data"><h2>Data &amp; Exports</h2>' +
+        '<div class="pnhud-settings-control-row"><button type="button" data-settings-section="players">Export saved players</button>' +
+        (globalThis.PokerNowRuntimeScope?.compatibilityPersonPolicy === 'manual-opaque-ledger-v1' ? '<button type="button" data-compatibility-person-open="manage">Linked account exports</button><button type="button" data-compatibility-person-open="backup">Person + Career Backup</button>' : '') +
+        '</div><p class="pnhud-settings-help">Compare exports using PokerNow player ID. CSV files cannot restore data.</p>' +
+        '<div class="pnhud-settings-group" data-settings-session-exports><h3>Export Session CSV</h3><p>Download all recorded players in a saved Session.</p>' +
+        '<button type="button" data-session-export-load>Choose a saved Session</button><select aria-label="Saved Session" hidden></select> ' +
+        '<button type="button" data-settings-session-export hidden>Export Session CSV</button><p role="status" aria-live="polite" data-settings-session-status></p></div>' +
+        '<div class="pnhud-career-data-host">' + careerDataBodyHtml() + '</div></section>';
     }
-    if (section === 'diagnostics') {
+    if (section === 'diagnostics' && diagnosticsRequested) {
       var armedMarker = pauseDiagnosticCaptureState.pendingMarker && pauseDiagnosticCaptureState.pendingMarker.marker;
-      return '<section class="pnhud-settings-section pnhud-settings-diagnostics" data-settings-content="diagnostics"><h2>Diagnostics</h2>' +
+      return '<section class="pnhud-settings-section pnhud-settings-diagnostics" data-settings-content="diagnostics"><h2>Advanced / Troubleshooting</h2><button type="button" data-settings-section="about">Back to About</button>' +
         '<div class="pnhud-settings-control-row pnhud-hand-stat-inspector-control"><span>Review finalized per-hand statistic decisions without DevTools.</span><button type="button" class="pnhud-open-hand-stat-inspector" aria-haspopup="dialog" aria-controls="pnhud-hand-stat-inspector-host" aria-expanded="' + (handStatInspectorState.open ? 'true' : 'false') + '">Hand Stat Inspector</button></div><div id="pnhud-hand-stat-inspector-host" class="pnhud-hand-stat-inspector-host">' + handStatInspectorHtml() + '</div>' +
         '<div class="pnhud-profile-score-inspector-host">' + profileScoreInspectorHtml() + '</div>' +
         '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-developer-tools"' + (hudUiPreferences.developerToolsVisible ? ' checked' : '') + '> Show developer tools</label>' +
+        (hudUiPreferences.developerToolsVisible ? '<div class="pnhud-settings-group"><h3>Seat HUD inspection</h3><p class="pnhud-settings-help">Presentation aids for troubleshooting. Saved choices stay in effect when developer tools are hidden.</p>' +
+        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-debug-identity"' + (debugSeatIdentity ? ' checked' : '') + '> Show seat identity labels</label>' +
+        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-withheld"' + (showWithheldPlaceholders ? ' checked' : '') + '> Show withheld overlay placeholders</label>' +
+        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-anchor-boxes"' + (showOverlayBoxes ? ' checked' : '') + '> Deep debug: anchor boxes</label>' +
+        '</div>' : '') +
         '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-pause-capture"' + (pauseLifecycleCaptureEnabled ? ' checked' : '') + '> Enable bounded Pause/Resume diagnostic capture</label>' +
         '<p class="pnhud-settings-help">Disabled by default. Mark a window, close the panel automatically, then trigger PokerNow by keyboard, button, menu, or touch. Captures are sanitized and never commit statistics or change hand lifecycle.</p>' +
         '<div class="pnhud-pause-capture-actions"><button type="button" class="pnhud-mark-next-pause"' + (pauseLifecycleCaptureEnabled ? '' : ' disabled') + '>Mark Pause Window</button><button type="button" class="pnhud-mark-next-resume"' + (pauseLifecycleCaptureEnabled ? '' : ' disabled') + '>Mark Resume Window</button><button type="button" class="pnhud-clear-pause-capture"' + (pauseLifecycleCaptureEnabled ? '' : ' disabled') + '>Clear Capture</button><button type="button" class="pnhud-export-pause-capture"' + (pauseLifecycleCaptureEnabled ? '' : ' disabled') + '>Export Pause Capture</button></div>' +
@@ -4604,12 +4882,22 @@
     return '<section class="pnhud-settings-section" data-settings-content="about"><h2>About</h2><p><strong>PokerNow Stats HUD</strong></p><p>Live finalized poker statistics with configurable per-seat overlays.</p><dl class="pnhud-about-meta"><div><dt>Version</dt><dd>' + escapeHtml(version) + '</dd></div><div><dt>Build</dt><dd>' + escapeHtml(PNHUD_BUILD_ID) + '</dd></div></dl><button type="button" class="pnhud-reset-configuration">Reset interface configuration</button><p class="pnhud-settings-help">Resets display, appearance, positions, and overlay selection. Accumulated poker statistics are not erased.</p></section>';
   }
 
-  function renderSettingsPanel() {
+  function renderSettingsPanel(statFocus) {
     if (!ownsRuntimeController()) return;
     if (!settingsPanel || !settingsPanel.isConnected) return;
     settingsPanel.hidden = !hudUiPreferences.settingsOpen;
     settingsPanel.setAttribute('aria-hidden', hudUiPreferences.settingsOpen ? 'false' : 'true');
     if (settingsLauncher) settingsLauncher.setAttribute('aria-expanded', hudUiPreferences.settingsOpen ? 'true' : 'false');
+    var previousMain = settingsPanel.querySelector('main');
+    var section = hudUiPreferences.selectedSettingsSection;
+    var sameSection = settingsPanel.dataset.pnhudRenderedSection === section;
+    var scrollTop = sameSection && previousMain ? previousMain.scrollTop : 0;
+    var preserveAppearance = sameSection && section === 'appearance' && previousMain && hudUiPreferences.settingsOpen;
+    var transparencyOpen = preserveAppearance && previousMain.querySelector('.pnhud-transparency')?.open;
+    var active = document.activeElement;
+    var appearanceChoices = '[data-theme-preset],[data-accent-theme],[data-panel-theme],.pnhud-transparency summary,.pnhud-transparency input';
+    var appearanceFocus = preserveAppearance ? Array.from(previousMain.querySelectorAll(appearanceChoices)).indexOf(active) : -1;
+    settingsPanel.dataset.pnhudRenderedSection = section;
     settingsPanel.innerHTML = '<div class="pnhud-settings-window" role="document"><header><div><strong>PokerNow Stats HUD</strong><span>Settings</span></div><button type="button" class="pnhud-settings-close" aria-label="Close settings">\u00d7</button></header><div class="pnhud-settings-layout"><nav aria-label="Settings sections">' + settingsNavigationHtml() + '</nav><main tabindex="-1">' + settingsSectionHtml() + '</main></div></div>';
     if (hudUiPreferences.settingsOpen && hudUiPreferences.selectedSettingsSection === 'players') {
       var wasOpen = trackedPlayersState.open;
@@ -4619,6 +4907,18 @@
     } else closeTrackedPlayers();
     if (hudUiPreferences.selectedSettingsSection === 'overlay') bindOverlayStatCustomizer(settingsPanel);
     if (hudUiPreferences.selectedSettingsSection === 'hud') bindLeaderboardStatCustomizer(settingsPanel);
+    var main = settingsPanel.querySelector('main');
+    if (main) {
+      if (transparencyOpen) main.querySelector('.pnhud-transparency').open = true;
+      if (appearanceFocus >= 0) main.querySelectorAll(appearanceChoices)[appearanceFocus]?.focus({ preventScroll: true });
+      if (statFocus) {
+        var items = main.querySelectorAll('[' + statFocus.attribute + ']');
+        var item = Array.from(items).find(function (element) { return element.getAttribute(statFocus.attribute) === statFocus.id; });
+        var grip = item && item.querySelector('.pnhud-stat-grip');
+        if (grip) grip.focus({ preventScroll: true });
+      }
+      main.scrollTop = scrollTop;
+    }
     if (hudUiPreferences.selectedSettingsSection === 'career-data') refreshCareerDataSummary(false);
     applyHudUiAppearance();
   }
@@ -4750,9 +5050,12 @@
       return;
     }
     var before = boardCompanionEventEssentials();
+    if (open && hudUiPreferences.selectedSettingsSection === 'diagnostics' && !diagnosticsRequested)
+      updateHudUiPreferences({ selectedSettingsSection: 'about' }, 'settings-normal-entry', { render: false });
     if (open) settingsUiDiagnostics.settingsOpenCount += 1;
     else {
       settingsUiDiagnostics.settingsCloseCount += 1;
+      diagnosticsRequested = false;
       PokerHandStatInspector.close(handStatInspectorState);
     }
     updateHudUiPreferences({ settingsOpen: open }, source || (open ? 'launcher-open' : 'settings-close'), { render: false });
@@ -4785,6 +5088,7 @@
     applyHudUiPreference(nextPreferences, source || 'visibility-change');
     displayMode = normalized;
     renderSettingsPanel();
+    ensureHudToggle();
     var update = {};
     update[STORAGE_KEYS.displayMode] = normalized;
     update[STORAGE_KEYS.hudUiPreferences] = nextPreferences;
@@ -4835,6 +5139,18 @@
   }
 
   function handleSettingsPanelClick(event) {
+    if (event.target.closest && event.target.closest('.pnhud-pot-odds-position-lock')) return updateHudUiPreferences({potOddsDraggingLocked: !hudUiPreferences.potOddsDraggingLocked}, 'pot-odds-lock-button');
+    var widgetReset = event.target.closest && event.target.closest('[data-widget-reset]');
+    if (widgetReset && tableWidgets) return tableWidgets.configure(widgetReset.dataset.widgetReset, 'reset');
+    if (event.target.closest('[data-unlock-widget-positions]') && tableWidgets) return tableWidgets.unlockAll();
+    if (event.isTrusted && event.target.closest('[data-session-export-load]')) return loadSettingsSessionExports();
+    var sessionExport = event.target.closest('[data-settings-session-export]');
+    if (event.isTrusted && sessionExport && !sessionExport.disabled) {
+      var host = sessionExport.closest('[data-settings-session-exports]');
+      var picker = host.querySelector('select');
+      if (!picker.hidden && picker.value && picker.value !== historicalSessionId)
+        return sessionCsvAction.run({ sessionId: picker.value, liveSessionId: historicalSessionId, settingsHost: host });
+    }
     if (globalThis.PokerNowRuntimeScope?.compatibilityPersonPolicy === 'manual-opaque-ledger-v1' && event.isTrusted && event.target.closest('[data-compatibility-person-open]')) {chrome.runtime.sendMessage({type:'PNHUD_OPEN_COMPATIBILITY_PERSONS',view:event.target.closest('[data-compatibility-person-open]').getAttribute('data-compatibility-person-open')==='backup'?'backup':'manage'});return;}
 
     var sectionButton = event.target.closest && event.target.closest('[data-settings-section]');
@@ -4842,6 +5158,8 @@
       var settingsBefore = boardCompanionEventEssentials();
       var selectedSection = sectionButton.dataset.settingsSection;
       if (selectedSection !== 'diagnostics') PokerHandStatInspector.close(handStatInspectorState);
+      if (selectedSection === 'diagnostics' && !diagnosticsRequested) return;
+      if (selectedSection !== 'diagnostics') diagnosticsRequested = false;
       if (selectedSection !== 'career-data') {
         careerDataUiState.removalRequestToken += 1;
         careerDataUiState.importRequestToken += 1;
@@ -4942,41 +5260,28 @@
     if (event.target.closest && event.target.closest('.pnhud-copy-action-sequence')) return copyActionSequence();
     if (event.target.closest && event.target.closest('.pnhud-inject-test')) return injectTestEvent();
     var accent = event.target.closest && event.target.closest('[data-accent-theme]');
-    if (accent) return updateHudUiPreferences({ accentTheme: accent.dataset.accentTheme }, 'appearance-accent');
+    if (accent) return updateHudUiPreferences({ accentTheme: accent.dataset.accentTheme, panelTheme: hudUiPreferences.panelTheme || PokerHudSettings.themeTokens(hudUiPreferences).id }, 'appearance-accent');
+    var panelColor = event.target.closest && event.target.closest('[data-panel-theme]');
+    if (panelColor) return updateHudUiPreferences({ panelTheme: panelColor.dataset.panelTheme }, 'appearance-panel');
+    var preset = event.target.closest && event.target.closest('[data-theme-preset]');
+    if (preset) {
+      var themePreset = PokerHudSettings.THEME_PRESETS[preset.dataset.themePreset];
+      return updateHudUiPreferences({ accentTheme: themePreset.accentTheme, panelTheme: themePreset.panelTheme }, 'appearance-preset');
+    }
     if (event.target.closest && event.target.closest('.pnhud-reset-configuration')) return resetInterfaceConfiguration();
   }
 
   function handleSettingsPanelInput(event) {
-    if (event.target.classList.contains('pnhud-dashboard-opacity')) {
-      var dashboardOpacity = Math.max(0.1, Math.min(1, Number(event.target.value) / 100));
-      var dashboardRoot = document.getElementById(playerDashboardId);
-      if (dashboardRoot) dashboardRoot.style.setProperty('--pnhud-dashboard-background-opacity', String(dashboardOpacity));
-      var dashboardOutput = settingsPanel.querySelector('.pnhud-dashboard-opacity-value');
-      if (dashboardOutput) dashboardOutput.textContent = Math.round(dashboardOpacity * 100) + '%';
-      return;
-    }
-    if (event.target.classList.contains('pnhud-settings-panel-opacity')) {
-      var settingsOpacity = Math.max(0.1, Math.min(1, Number(event.target.value) / 100));
-      if (settingsPanel) {
-        settingsPanel.style.setProperty('--pnhud-settings-background-opacity', String(settingsOpacity));
-        settingsPanel.style.setProperty('--pnhud-settings-surface-opacity', String(Math.max(0.1, Math.min(0.34, settingsOpacity * 0.34))));
-      }
-      var settingsOutput = settingsPanel.querySelector('.pnhud-settings-panel-opacity-value');
-      if (settingsOutput) settingsOutput.textContent = Math.round(settingsOpacity * 100) + '%';
-      return;
-    }
-    if (!event.target.classList.contains('pnhud-settings-opacity')) return;
-    var opacity = Math.max(0.1, Math.min(1, Number(event.target.value) / 100));
-    var detailsRoot = document.getElementById(detailsRootId);
-    if (detailsRoot) {
-      detailsRoot.style.setProperty('--pnhud-hud-opacity', String(opacity));
-      detailsRoot.style.setProperty('--pnhud-surface-opacity', String(Math.max(0.04, Math.min(0.18, opacity * 0.16))));
-    }
-    var output = settingsPanel.querySelector('.pnhud-opacity-value');
-    if (output) output.textContent = Math.round(opacity * 100) + '%';
+    var control = panelOpacityControls.find(function (entry) { return event.target.classList.contains(entry.input); });
+    if (!control) return;
+    var value = PokerHudSettings.merge(hudUiPreferences, { [control.key]: Number(event.target.value) / 100 })[control.key];
+    applyPanelOpacity(control, value);
+    var output = event.target.closest('label')?.querySelector('output');
+    if (output) output.textContent = Math.round(value * 100) + '%';
   }
 
   function handleSettingsPanelChange(event) {
+    if (event.target.dataset && event.target.dataset.tableWidget && tableWidgets) return tableWidgets.configure(event.target.dataset.tableWidget, event.target.dataset.widgetField, event.target.checked);
     if (event.target.classList.contains('pnhud-career-import-file-input')) {
       var careerImportFile = event.target.files && event.target.files[0];
       event.target.value = '';
@@ -5001,10 +5306,6 @@
     if (event.target.classList.contains('pnhud-settings-leaderboard-visible')) return writeVisibilityState(seatOverlaysVisible(), event.target.checked, 'settings-leaderboard');
     if (event.target.classList.contains('pnhud-settings-sync-leaderboard')) return updateLeaderboardSync(event.target.checked, event.target.checked ? 'sync-enabled' : 'sync-disabled');
     if (event.target.name === 'pnhud-leaderboard-stat-source') return updateLeaderboardSource(event.target.value);
-    if (event.target.classList.contains('pnhud-settings-opportunity-layout')) {
-      if (updateHudUiPreferences({ opportunityStatsLayout: event.target.value }, 'overlay-opportunity-layout')) refreshHud();
-      return;
-    }
     if (event.target.name === 'pnhud-seat-hud-stat-source') {
       var nextSeatHudSource = PokerSeatOverlay.normalizeStatSource(event.target.value);
       if (updateHudUiPreferences({ seatHudStatSource: nextSeatHudSource }, 'seat-hud-stat-source')) {
@@ -5022,13 +5323,16 @@
       if (updateHudUiPreferences({ showPlayerProfiles: event.target.checked }, 'overlay-player-profiles')) refreshHud();
       return;
     }
+    if (event.target.classList.contains('pnhud-settings-pot-odds-lock')) {
+      if (activePotOddsDrag) finishPotOddsDrag(null, true);
+      return updateHudUiPreferences({ potOddsDraggingLocked: event.target.checked }, 'pot-odds-lock');
+    }
     if (event.target.classList.contains('pnhud-settings-pot-odds')) {
       if (updateHudUiPreferences({ showPotOdds: event.target.checked }, 'hud-pot-odds')) refreshPotOddsFromLedger('setting changed');
       return;
     }
-    if (event.target.classList.contains('pnhud-settings-opacity')) return updateHudUiPreferences({ hudOpacity: Number(event.target.value) / 100 }, 'appearance-opacity');
-    if (event.target.classList.contains('pnhud-settings-panel-opacity')) return updateHudUiPreferences({ settingsBackgroundOpacity: Number(event.target.value) / 100 }, 'appearance-settings-opacity');
-    if (event.target.classList.contains('pnhud-dashboard-opacity')) return updateHudUiPreferences({ dashboardBackgroundOpacity: Number(event.target.value) / 100 }, 'appearance-dashboard-opacity');
+    var opacityControl = panelOpacityControls.find(function (entry) { return event.target.classList.contains(entry.input); });
+    if (opacityControl) return updateHudUiPreferences({ [opacityControl.key]: Number(event.target.value) / 100 }, 'appearance-opacity');
     if (event.target.classList.contains('pnhud-settings-hud-size')) return updateHudUiPreferences({ hudSize: event.target.value }, 'appearance-size');
     if (event.target.classList.contains('pnhud-settings-developer-tools')) return updateHudUiPreferences({ developerToolsVisible: event.target.checked }, 'diagnostics-developer-tools');
     if (event.target.classList.contains('pnhud-settings-pause-capture')) {
@@ -5062,7 +5366,7 @@
       settingsLauncher.setAttribute('aria-haspopup', 'dialog');
       settingsLauncher.dataset.pnhudOwned = 'true';
       settingsLauncher.setAttribute('data-pnhud-owned', 'true');
-      document.body.appendChild(settingsLauncher);
+      document.documentElement.appendChild(settingsLauncher);
       settingsUiDiagnostics.launcherCreated = true;
     }
     if (settingsLauncher.dataset.pnhudOwned !== 'true') settingsLauncher.dataset.pnhudOwned = 'true';
@@ -5083,7 +5387,7 @@
       settingsPanel.setAttribute('aria-label', 'PokerNow Stats HUD settings');
       settingsPanel.dataset.pnhudOwned = 'true';
       settingsPanel.setAttribute('data-pnhud-owned', 'true');
-      document.body.appendChild(settingsPanel);
+      document.documentElement.appendChild(settingsPanel);
       settingsUiDiagnostics.settingsPanelCreated = true;
       panelCreatedNow = true;
     }
@@ -5099,6 +5403,7 @@
     }
     if (!settingsKeydownListener) {
       settingsKeydownListener = function (event) {
+        if (event.key === 'Escape' && settingsPanel.querySelector('.pnhud-stat-drag-preview')) return;
         if (event.key === 'Escape' && pauseDiagnosticCaptureState.pendingMarker) {
           event.preventDefault();
           event.stopImmediatePropagation();
@@ -5234,6 +5539,7 @@
     element.style.left = placement.x + 'px';
     element.style.top = placement.y + 'px';
     element.style.right = 'auto';
+    syncLeaderboardLauncherFocus(element);
     element.classList.toggle('pnhud-leaderboard-drag-unlocked', !leaderboardHudPosition.locked);
     element.classList.toggle('pnhud-leaderboard-dragging', Boolean(activeLeaderboardHudDrag));
     leaderboardHudPositionDiagnostics.effectivePosition = { x: placement.x, y: placement.y };
@@ -5285,6 +5591,7 @@
     drag.moved = drag.moved || Math.abs(placement.x - drag.startX) >= 1 || Math.abs(placement.y - drag.startY) >= 1;
     drag.element.style.left = placement.x + 'px';
     drag.element.style.top = placement.y + 'px';
+    syncLeaderboardLauncherFocus(drag.element);
     leaderboardHudPositionDiagnostics.effectivePosition = { x: placement.x, y: placement.y };
   }
 
@@ -5785,10 +6092,30 @@
     return result;
   }
 
+  function applyPotOddsNativePanelOcclusion(surfaces) {
+    if (surfaces) {
+      potOddsNativePanelSurfaces = surfaces.filter(function (surface) { return surface.expanded || surface.blocking; });
+      var elements = potOddsNativePanelSurfaces.map(function (surface) { return surface.element; });
+      if (nativePanelResizeObserver) {
+        observedNativePanelElements.forEach(function (element) { if (elements.indexOf(element) < 0) nativePanelResizeObserver.unobserve(element); });
+        elements.forEach(function (element) { if (observedNativePanelElements.indexOf(element) < 0) nativePanelResizeObserver.observe(element); });
+        observedNativePanelElements = elements;
+      }
+    }
+    if (!heroPotOddsElement || !heroPotOddsElement.isConnected) return;
+    // Clip the host's paint and hit area; native panels stay in their own tree.
+    var rects = potOddsNativePanelSurfaces.filter(function (surface) { return surface.element.isConnected && isVisible(surface.element); })
+      .map(function (surface) { return surface.element.getBoundingClientRect(); });
+    if (heroPotOddsElement.hidden || !rects.length) removeSeatOverlayClip(heroPotOddsElement);
+    else applySeatHudExpandedPanelOcclusion(heroPotOddsElement, rects);
+  }
+
   function applyNativePanelOcclusion(reason) {
     nativePanelOcclusionFrame = null;
-    if (extensionCleanedUp || !seatOverlayController || !seatOverlayLayer) return;
+    if (extensionCleanedUp) return;
     var surfaces = visibleSeatHudSurfaces();
+    applyPotOddsNativePanelOcclusion(surfaces);
+    if (!seatOverlayController || !seatOverlayLayer) return;
     var panels = surfaces.filter(function (surface) { return surface.blocking; });
     var expandedSurfaces = surfaces.filter(function (surface) { return surface.expanded; }).slice(0, 8);
     var expandedSurface = expandedSurfaces[0] || null;
@@ -6304,6 +6631,7 @@
   }
 
   function beginPotOddsDrag(event) {
+    if (hudUiPreferences.potOddsDraggingLocked) return;
     if (activePotOddsDrag) {
       recordBoardCompanionEvent('drag-pointerdown-rejected', 'another pot-odds drag is already active');
       return;
@@ -6405,6 +6733,7 @@
       recordPotOddsForensic('host-root-adopted', 'same-id pot-odds root replacement');
     }
     installPotOddsDragBehavior(potOddsLayer);
+    if (priorRoot !== potOddsLayer) scheduleNativePanelOcclusion('Pot Odds host mounted');
     return potOddsLayer;
   }
 
@@ -6850,6 +7179,7 @@
     if (resetAppliedNow) recordBoardCompanionEvent('reset-applied', '0/0 reset rendered at the current canonical LEFT slot');
     recordPotOddsForensic(placement.safe ? 'placement-succeeded' : holdLastSafePlacement ? 'placement-held-visible' : 'placement-unavailable', reason, { anchorType: anchors.anchorType, boardGeometryAvailable: Boolean(anchors.boardRect), fallbackUsed: anchors.fallbackUsed === true, placementSafe: placement.safe, heldVisible: holdLastSafePlacement });
     recordBoardCompanionEvent(canonicalPlacementReady ? 'panel-position' : 'stale-geometry-retained', reason || 'pot-odds positioned');
+    applyPotOddsNativePanelOcclusion();
     return placement.safe;
   }
 
@@ -6865,6 +7195,7 @@
       recordBoardCompanionEvent('hide-attempt', !(seatOverlaysVisible() || leaderboardVisible()) ? 'HUD off' : !hudUiPreferences.showPotOdds ? 'Show Pot Odds disabled' : potOddsPresentation && potOddsPresentation.panelHiddenReason || 'table companion is not applicable');
       cancelHeroPotOddsVisibilityGuarantee('render gate is not supported');
       if (heroPotOddsElement) {
+        removeSeatOverlayClip(heroPotOddsElement);
         if (!heroPotOddsElement.hidden) { heroPotOddsElement.hidden = true; heroPotOddsVisibilityStats.domWrites += 1; }
         if (heroPotOddsElement.innerHTML) { heroPotOddsElement.innerHTML = ''; heroPotOddsVisibilityStats.domWrites += 1; }
       }
@@ -7258,7 +7589,7 @@
           overlayPlacementFailureKeys.add(stringPlayerId);
           pipelineHealth.overlayPlacementFailures += 1;
         }
-        entries.push({ playerId: stringPlayerId, name: mapping.name, seatId: mapping.seatElementId, confirmed: false, rect: null, stats: stats, statSource: currentSeatHudStatSource(), profileStatSource: 'session', displayedProfile: displayedProfile, showPlayerProfiles: hudUiPreferences.showPlayerProfiles, displayedStatIds: displayedStatIds.slice(), opportunityStatsLayout: hudUiPreferences.opportunityStatsLayout, reason: reason });
+        entries.push({ playerId: stringPlayerId, name: mapping.name, seatId: mapping.seatElementId, confirmed: false, rect: null, stats: stats, statSource: currentSeatHudStatSource(), profileStatSource: 'session', displayedProfile: displayedProfile, showPlayerProfiles: hudUiPreferences.showPlayerProfiles, displayedStatIds: displayedStatIds.slice(), reason: reason });
         return;
       }
       var identityAnchorRect = anchorRectRecord(element);
@@ -7271,7 +7602,7 @@
           overlayPlacementFailureKeys.add(stringPlayerId);
           pipelineHealth.overlayPlacementFailures += 1;
         }
-        entries.push({ playerId: stringPlayerId, name: mapping.name, seatId: mapping.seatElementId, confirmed: false, rect: null, stats: stats, statSource: currentSeatHudStatSource(), profileStatSource: 'session', displayedProfile: displayedProfile, showPlayerProfiles: hudUiPreferences.showPlayerProfiles, displayedStatIds: displayedStatIds.slice(), opportunityStatsLayout: hudUiPreferences.opportunityStatsLayout, reason: reason });
+        entries.push({ playerId: stringPlayerId, name: mapping.name, seatId: mapping.seatElementId, confirmed: false, rect: null, stats: stats, statSource: currentSeatHudStatSource(), profileStatSource: 'session', displayedProfile: displayedProfile, showPlayerProfiles: hudUiPreferences.showPlayerProfiles, displayedStatIds: displayedStatIds.slice(), reason: reason });
         return;
       }
       overlayPlacementFailureKeys.delete(stringPlayerId);
@@ -7306,7 +7637,6 @@
         displayedProfile: displayedProfile,
         showPlayerProfiles: hudUiPreferences.showPlayerProfiles,
         displayedStatIds: displayedStatIds.slice(),
-        opportunityStatsLayout: hudUiPreferences.opportunityStatsLayout,
         reason: reason
       });
     });
@@ -7413,6 +7743,7 @@
     });
     seatLayoutObserver.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-expanded', 'aria-selected', 'data-player-name', 'data-player-id', 'data-player-uuid', 'data-seat', 'data-seat-index', 'data-stack', 'data-chips'] });
     if (typeof ResizeObserver !== 'undefined') {
+      nativePanelResizeObserver = new ResizeObserver(function () { scheduleNativePanelOcclusion('native panel resized'); });
       seatResizeObserver = new ResizeObserver(function () {
         pipelineHealth.seatResizeObserverCallbacks += 1;
         scheduleSeatDiscovery('confirmed seat resized');
@@ -7455,6 +7786,8 @@
         }, 160);
       });
     };
+    nativePanelScrollListener = function () { scheduleNativePanelOcclusion('native panel or document scrolled'); };
+    window.addEventListener('scroll', nativePanelScrollListener, { capture: true, passive: true });
     window.addEventListener('resize', windowLayoutListener, { passive: true });
     if (window.visualViewport) {
       window.visualViewport.addEventListener('resize', windowLayoutListener, { passive: true });
@@ -7469,39 +7802,43 @@
     var useLive = realPage && liveEvents.length > 0;
     var events = realPage ? liveEvents : saved[mode === 'allTime' ? STORAGE_KEYS.allTime : STORAGE_KEYS.session] || [];
     var activeParticipants = realPage && activeHandState ? activeHandState.participants || {} : {};
-    var players = realPage
-      ? Array.from(new Set(events.map(function (event) { return event.player; })
-        .concat(Object.keys(activeParticipants))
-        .concat(Array.from(confirmedSeatMappings.values()).map(function (mapping) { return mapping.name; })))).sort()
-      : PokerMockData.players.map(function (profile) { return profile.name; });
+    var players = realPage ? [] : PokerMockData.players.map(function (profile) { return profile.name; });
     var playerEntries = [];
     if (realPage) {
-      var seenStableIds = new Set();
+      var byStableId = new Map();
+      var legacyNames = new Set();
       events.forEach(function (event) {
         var playerId = event && event.playerId !== null && event.playerId !== undefined ? String(event.playerId) : '';
-        if (!playerId || seenStableIds.has(playerId)) return;
-        seenStableIds.add(playerId);
-        playerEntries.push({ playerId: playerId, playerName: stablePlayerNameForEvents(playerId, events) || event.player || '' });
+        if (!event) return;
+        if (!playerId) {
+          legacyNames.add(event.player);
+        } else if (!byStableId.get(playerId)) {
+          byStableId.set(playerId, socketPlayerNames.get(playerId) || event.player || '');
+        }
       });
       Object.keys(activeParticipants).forEach(function (participantName) {
         var participant = activeParticipants[participantName] || {};
+        participantName = participant.name || participantName;
         var playerId = PokerPlayerProfileShadowStore.livePlayerIdentity(participant.playerId);
-        if (!playerId || seenStableIds.has(playerId)) return;
-        seenStableIds.add(playerId);
-        playerEntries.push({ playerId: playerId, playerName: participant.name || participantName });
+        if (!playerId) legacyNames.add(participantName);
+        else if (!byStableId.has(playerId)) byStableId.set(playerId, participant.name || participantName);
       });
       confirmedSeatMappings.forEach(function (mapping, mappedPlayerId) {
         var playerId = PokerPlayerProfileShadowStore.livePlayerIdentity(mappedPlayerId);
-        if (!playerId || seenStableIds.has(playerId)) return;
-        seenStableIds.add(playerId);
-        playerEntries.push({ playerId: playerId, playerName: mapping.name || socketPlayerNames.get(playerId) || '' });
+        if (!playerId) legacyNames.add(mapping.name);
+        else if (!byStableId.has(playerId)) byStableId.set(playerId, mapping.name || socketPlayerNames.get(playerId) || '');
       });
-      players.forEach(function (playerName) {
-        if (!playerEntries.some(function (entry) { return entry.playerName === playerName; })) playerEntries.push({ playerId: null, playerName: playerName });
+      var labels = new Set(byStableId.values());
+      byStableId.forEach(function (playerName, playerId) {
+        playerEntries.push({ playerId: playerId, playerName: playerName });
+      });
+      legacyNames.forEach(function (playerName) {
+        if (typeof playerName === 'string' && !labels.has(playerName)) playerEntries.push({ playerId: null, playerName: playerName });
       });
       playerEntries.sort(function (left, right) {
         return left.playerName.localeCompare(right.playerName) || String(left.playerId || '').localeCompare(String(right.playerId || ''));
       });
+      players = Array.from(new Set(playerEntries.map(function (entry) { return entry.playerName; })));
     }
     var runtimeStatus = hudRuntimeStatusState.displayedStatus;
     var fullLogAvailable = fullLogDisplaySourceAvailable && observedLog && observedLog.isConnected && isVisible(observedLog);
@@ -7537,6 +7874,18 @@
 
   function hudRuntimePresentation(status) {
     return PokerHudRuntimeStatus.presentation(status);
+  }
+
+  function leaderboardEmptyText() {
+    if (hudRuntimeStatusState.displayedStatus === 'live' && (legacyReliabilityNotice || initialExcludedHandId)) {
+      return 'Waiting for a verified hand.';
+    }
+    return 'Waiting for live data\u2026';
+  }
+
+  function updateLeaderboardEmptyText(root) {
+    var cell = root && root.querySelector('tbody td.pnhud-empty');
+    if (cell && cell.textContent !== leaderboardEmptyText()) cell.textContent = leaderboardEmptyText();
   }
 
   function resolveHudRuntimeStatusElements(root) {
@@ -7588,6 +7937,7 @@
     var note = elements.footer;
     if (badge && badge.textContent !== presentation.label) badge.textContent = presentation.label;
     if (note && note.textContent !== presentation.note) note.textContent = presentation.note;
+    updateLeaderboardEmptyText(root);
     recordPauseLifecycleHudRender('targeted-status-update', root, presentation, elements);
     console.log('[HUD STATUS] display reconciled', {
       displayedStatus: presentation.label,
@@ -7596,6 +7946,20 @@
       targeted: true
     });
     return Boolean(badge);
+  }
+
+  function scheduleHudStatusExpiry() {
+    if (hudRuntimeStatusState.displayedStatus !== 'live') {
+      if (hudStatusFreshnessTimer !== null) clearTimeout(hudStatusFreshnessTimer);
+      hudStatusFreshnessTimer = null;
+      return;
+    }
+    if (hudStatusFreshnessTimer !== null) return;
+    var remaining = hudRuntimeStatusState.lastSourceTransportAt + PokerHudRuntimeStatus.TRANSPORT_FRESHNESS_MS - Date.now();
+    hudStatusFreshnessTimer = setTimeout(function () {
+      hudStatusFreshnessTimer = null;
+      if (ownsRuntimeController()) reconcileHudRuntimeStatus({ reason: 'source-transport-freshness-check' });
+    }, Math.max(1, remaining));
   }
 
   function reconcileHudRuntimeStatus(input) {
@@ -7609,6 +7973,7 @@
     }, input || {});
     var previousRuntimeState = PokerHudRuntimeStatus.snapshot(hudRuntimeStatusState);
     var result = PokerHudRuntimeStatus.reconcile(hudRuntimeStatusState, input);
+    scheduleHudStatusExpiry();
     if (input.authoritativePauseState === 'resumed' && previousRuntimeState.authoritativePauseState === 'paused' && hudRuntimeStatusState.authoritativePauseState === 'resumed') {
       rearmLifecycleBoundaryAcquisition();
     }
@@ -7671,6 +8036,7 @@
         freshActivityState: {
           freshLiveActivityObserved: hudRuntimeStatusState.freshLiveActivityObserved,
           lastFreshGameStateAt: hudRuntimeStatusState.lastFreshGameStateAt,
+          lastSourceTransportAt: hudRuntimeStatusState.lastSourceTransportAt,
           framesCaptured: hudRuntimeStatusState.framesCaptured,
           packetsDecoded: hudRuntimeStatusState.packetsDecoded
         },
@@ -7700,33 +8066,46 @@
     return result;
   }
 
+  var focusLeaderboardClose = false;
+
+  function syncLeaderboardLauncherFocus(panel) {
+    var toggle = document.getElementById(toggleRootId);
+    if (!toggle) return;
+    var buttonBounds = toggle.getBoundingClientRect();
+    var panelBounds = panel.getBoundingClientRect();
+    var covered = panelBounds.left < buttonBounds.right && panelBounds.right > buttonBounds.left &&
+      panelBounds.top < buttonBounds.bottom && panelBounds.bottom > buttonBounds.top;
+    var tabIndex = covered ? -1 : 0;
+    if (toggle.tabIndex !== tabIndex) toggle.tabIndex = tabIndex;
+    if (covered && document.activeElement === toggle) {
+      var closeButton = panel.querySelector('.pnhud-leaderboard-close');
+      if (closeButton) closeButton.focus({ preventScroll: true });
+    }
+  }
+
   function ensureHudToggle() {
-    var detailsOpen = leaderboardVisible();
     var toggle = document.getElementById(toggleRootId);
     if (!toggle) {
       toggle = document.createElement('button');
+      toggle.type = 'button';
       toggle.id = toggleRootId;
       toggle.className = 'pnhud-toggle';
-      toggle.type = 'button';
-      (document.body || document.documentElement).appendChild(toggle);
-      console.log('[HUD UI ROOT] created', { rootId: toggleRootId, parent: toggle.parentElement && toggle.parentElement.tagName });
-    } else if (document.body && toggle.parentElement !== document.body) {
-      document.body.appendChild(toggle);
-      console.log('[HUD UI ROOT] replaced', { rootId: toggleRootId, reason: 'moved top-level toggle root under BODY' });
-    } else {
-      console.log('[HUD UI ROOT] found existing', { rootId: toggleRootId, connected: toggle.isConnected });
-    }
-    toggle.className = 'pnhud-toggle';
-    toggle.type = 'button';
-    if (toggle.dataset.pnhudToggleBound !== 'true') {
-      toggle.dataset.pnhudToggleBound = 'true';
+      toggle.textContent = 'Leaderboard';
+      toggle.setAttribute('aria-controls', detailsRootId);
+      toggle.setAttribute('data-pnhud-owned', 'true');
       toggle.addEventListener('click', function () {
-        writeVisibilityState(seatOverlaysVisible(), !leaderboardVisible(), 'top-right-hud-toggle');
+        var opening = !leaderboardVisible();
+        focusLeaderboardClose = opening;
+        if (!writeVisibilityState(seatOverlaysVisible(), opening, 'leaderboard-toggle')) focusLeaderboardClose = false;
       });
+      document.documentElement.appendChild(toggle);
     }
-    toggle.textContent = detailsOpen ? 'Hide HUD' : 'HUD';
-    toggle.setAttribute('aria-expanded', detailsOpen ? 'true' : 'false');
-    toggle.title = detailsOpen ? 'Collapse PokerNow Stats HUD details' : 'Open PokerNow Stats HUD details';
+    var open = leaderboardVisible();
+    if (!open && toggle.tabIndex !== 0) toggle.tabIndex = 0;
+    var pressed = String(open);
+    if (toggle.getAttribute('aria-pressed') !== pressed) {
+      toggle.setAttribute('aria-pressed', pressed);
+    }
     return toggle;
   }
 
@@ -7778,7 +8157,7 @@
     synchronizeDerivedDisplayMode();
     var detailsOpen = leaderboardVisible();
     logUiDisplayModeLoaded(saved);
-    var bootstrapped = PokerHudUiBootstrap.ensureRoots(document, displayMode);
+    var bootstrapped = PokerHudUiBootstrap.ensureRoots(document, displayMode, { createToggle: false });
     if (bootstrapped.created.details) {
       console.log('[HUD UI ROOT] created', { rootId: detailsRootId, parent: bootstrapped.detailsRoot.parentElement && bootstrapped.detailsRoot.parentElement.tagName, source: 'minimal root bootstrap' });
     }
@@ -7804,7 +8183,7 @@
     details.root.style.display = detailsOpen ? 'block' : 'none';
     if (!detailsOpen) console.log('[HUD UI ROOT] hidden', { rootId: detailsRootId, displayMode: displayMode, reason: reason });
     if (!details.host.innerHTML) {
-      details.host.innerHTML = '<div class="pnhud-header"><div class="pnhud-header-summary"><span class="pnhud-title">PokerNow Stats HUD</span><span class="pnhud-status-area"><span class="pnhud-demo">Connecting\u2026</span></span></div></div><table><tbody><tr><td colspan="5" class="pnhud-empty">Waiting for live data…</td></tr></tbody></table><p class="pnhud-note">HUD shell mounted · full renderer pending</p>';
+      details.host.innerHTML = '<div class="pnhud-header"><div class="pnhud-header-summary"><span class="pnhud-title">Leaderboard</span><span class="pnhud-status-area"><span class="pnhud-demo">Connecting\u2026</span></span></div></div><table><tbody><tr><td colspan="5" class="pnhud-empty">Waiting for live data…</td></tr></tbody></table><p class="pnhud-note">HUD shell mounted · full renderer pending</p>';
     }
     console.log('[HUD UI ROOT] hard fallback applied', {
       reason: reason,
@@ -7883,21 +8262,30 @@
     var dataNote = data.realPage
       ? runtimePresentation.note
       : 'Mock stats only \u00b7 no page data is read';
-    host.innerHTML = '<div class="pnhud-header"><div class="pnhud-header-summary"><span class="pnhud-title">PokerNow Stats HUD</span><span class="pnhud-status-area"><span class="pnhud-demo">' + dataLabel + '</span></span></div><div class="pnhud-header-actions"><button class="pnhud-open-settings" title="Open HUD settings">Settings</button><button class="pnhud-close" title="Hide HUD" aria-label="Hide HUD">\u00d7</button></div></div>' +
+    var restoreCloseFocus = detailsOpen && (focusLeaderboardClose ||
+      Boolean(document.activeElement && host.contains(document.activeElement) && document.activeElement.classList.contains('pnhud-leaderboard-close')));
+    focusLeaderboardClose = false;
+    var coverageNotice = document.getElementById('pnhud-statistics-coverage-notice');
+    host.innerHTML = '<div class="pnhud-header"><div class="pnhud-header-summary"><span class="pnhud-title">Leaderboard</span><span class="pnhud-status-area"><span class="pnhud-demo">' + dataLabel + '</span></span></div><button type="button" class="pnhud-leaderboard-close" aria-label="Hide Leaderboard">&#215;</button></div>' +
       '<div class="pnhud-tabs" aria-label="Leaderboard statistic source">' + ['session', 'career'].map(function (source) {
         return '<button data-leaderboard-source="' + source + '" aria-pressed="' + (currentLeaderboardStatSource() === source) + '" class="' + (currentLeaderboardStatSource() === source ? 'active' : '') + '">' + (source === 'career' ? 'Career' : 'Session') + '</button>';
       }).join('') + '</div>' +
       '<div class="pnhud-table-scroll"><table><thead><tr>' + tableHeaderHtml + '</tr></thead><tbody>' + tableRowsHtml +
-      '</tbody></table></div><p class="pnhud-note">' + dataNote + '</p>';
+      '</tbody></table></div><p class="pnhud-note"' + (data.realPage ? ' hidden' : '') + '>' + dataNote + '</p>';
+    if (coverageNotice) host.appendChild(coverageNotice);
+    updateLeaderboardEmptyText(host);
+    var closeLeaderboard = host.querySelector('.pnhud-leaderboard-close');
+    if (closeLeaderboard) closeLeaderboard.addEventListener('click', function () {
+      writeVisibilityState(seatOverlaysVisible(), false, 'leaderboard-close');
+      var toggle = document.getElementById(toggleRootId);
+      if (toggle) toggle.focus({ preventScroll: true });
+    });
+    if (closeLeaderboard && restoreCloseFocus) closeLeaderboard.focus({ preventScroll: true });
     recordPauseLifecycleHudRender('full-hud-render', details.root, runtimePresentation);
     host.querySelectorAll('[data-leaderboard-source]').forEach(function (button) {
       button.addEventListener('click', function () {
         updateLeaderboardSource(button.dataset.leaderboardSource);
       });
-    });
-    host.querySelector('.pnhud-open-settings').addEventListener('click', function () { setSettingsOpen(true, 'leaderboard-settings-shortcut'); });
-    host.querySelector('.pnhud-close').addEventListener('click', function () {
-      writeDisplayMode(displayModeForSurfaceChange('leaderboard', false));
     });
     installLeaderboardHudDragBehavior(host);
     applyLeaderboardHudPosition(hudUiPreferences.hudSize === 'default' ? 'HUD render' : 'size-change-clamp', true);
@@ -7929,12 +8317,26 @@
 
   function updateHealthPanel() {
     PokerHudHealth.update(document.getElementById(settingsPanelId), pipelineHealth);
-    var host=document.getElementById(detailsRootId);
-    if(host && legacyReliabilityNotice){var notice=document.getElementById('pnhud-statistics-coverage-notice');if(!notice){notice=document.createElement('p');notice.id='pnhud-statistics-coverage-notice';notice.className='pnhud-dashboard-help';notice.setAttribute('role','status');host.appendChild(notice);}notice.textContent=legacyReliabilityNotice;}
+    var host = document.getElementById(rootId) || document.getElementById(detailsRootId);
+    var notice = document.getElementById('pnhud-statistics-coverage-notice');
+    var noticeText = legacyReliabilityNotice || (initialExcludedHandId ? 'Joined mid-hand. Waiting for a complete hand.' : '');
+    updateLeaderboardEmptyText(host);
+    if (!noticeText && notice) notice.remove();
+    if (host && noticeText) {
+      if (!notice) {
+        notice = document.createElement('p');
+        notice.id = 'pnhud-statistics-coverage-notice';
+        notice.className = 'pnhud-note';
+        notice.setAttribute('role', 'status');
+        host.appendChild(notice);
+      }
+      if (notice.textContent !== noticeText) notice.textContent = noticeText;
+    }
   }
 
   function traceFirstHandLifecycle(category, details, timestamp) {
-    if (!firstHandLifecycle) return null;
+    if (!firstHandLifecycle || firstHandLifecycle.currentTrace?.completedAt) return null;
+    if (typeof details === 'function') details = details();
     var entry = PokerFirstHandLifecycle.record(firstHandLifecycle, category, details || {}, timestamp);
     if (entry) console.log('[HUD FIRST HAND TRACE]', {
       startupType: firstHandLifecycle.currentTrace && firstHandLifecycle.currentTrace.startupType,
@@ -8995,6 +9397,9 @@
   }
 
   function canonicalSeatElement(element) {
+    var tableSeat = element.closest('.table-player');
+    if (tableSeat) return tableSeat;
+    if (element.querySelector('.table-player')) return null;
     var current = element;
     var best = element;
     for (var depth = 0; current && current !== document.body && depth < 7; depth += 1, current = current.parentElement) {
@@ -9027,8 +9432,19 @@
     Array.from(element.attributes || []).forEach(function (attribute) { if (attribute.name.indexOf('data-') === 0) dataAttributes[attribute.name] = attribute.value; });
     var reactInfo = inspectReactInternals(element);
     var playerLink = element.querySelector('a[href^="/players/"]');
+    var spans = element.querySelectorAll('.table-player-name > span > span.table-player-name-text');
+    var nativeSeat = element.matches('.table-player:not(.table-player-seat)');
+    if (element.matches('.table-player')) {
+      playerLink = nativeSeat && !spans.length ? element.querySelector('.table-player-name a[href^="/players/"]') : null;
+    }
+    var info = spans.length === 1 && spans[0].closest('.infos-ctn-container');
+    var span = nativeSeat && info && info.closest('.table-player') === element &&
+      info.querySelector('p.table-player-stack') && isVisible(spans[0]) ? spans[0] : null;
     var playerHrefMatch = playerLink && String(playerLink.getAttribute('href') || '').match(/^\/players\/([^/?#]+)/i);
-    var directHrefPlayerId = playerHrefMatch ? decodeURIComponent(playerHrefMatch[1]) : null;
+    var directHrefPlayerId = null;
+    if (playerHrefMatch) {
+      try { directHrefPlayerId = decodeURIComponent(playerHrefMatch[1]); } catch (_) { /* malformed profile link */ }
+    }
     var playerLinkName = playerLink ? elementVisibleText(playerLink) : null;
     var nameSelector = '[data-player-name], [class*="player-name" i], [class*="nickname" i], [class*="username" i]';
     var nameElements = (element.matches(nameSelector) ? [element] : []).concat(Array.from(element.querySelectorAll(nameSelector)));
@@ -9055,7 +9471,8 @@
       displayedName = nameLine ? nameLine.replace(/\s+\(?-?\d[\d,.]*\)?\s*$/, '').trim() : null;
     }
     if (displayedStack === null) displayedStack = parseVisibleNumber(textLines.slice(0, 6).join(' '));
-    displayedName = normalizeSeatNameFragment(displayedName, displayedStack);
+    if (span) nameElement = span;
+    displayedName = span ? span.textContent.trim() : normalizeSeatNameFragment(displayedName, displayedStack);
     var rawFragments = [];
     [element].concat(Array.from(element.querySelectorAll('*')).slice(0, 100)).forEach(function (candidate) {
       var directText = Array.from(candidate.childNodes || []).filter(function (node) { return node.nodeType === 3; }).map(function (node) { return String(node.textContent || '').trim(); }).filter(Boolean).join(' ');
@@ -9080,7 +9497,7 @@
     var directPlayerIds = [];
     if (directHrefPlayerId) directPlayerIds.push(String(directHrefPlayerId));
     ['data-player-id', 'data-player-uuid', 'data-user-id'].forEach(function (attributeName) { var value = element.getAttribute(attributeName); if (value) directPlayerIds.push(String(value)); });
-    Object.keys(reactInfo.relevantValues).forEach(function (path) { var value = String(reactInfo.relevantValues[path]); if (identityDiagnostics.socketPlayers.has(value)) directPlayerIds.push(value); });
+    if (!span) Object.keys(reactInfo.relevantValues).forEach(function (path) { var value = String(reactInfo.relevantValues[path]); if (identityDiagnostics.socketPlayers.has(value)) directPlayerIds.push(value); });
     var seatClassMatch = String(element.className || '').match(/(?:^|\s)table-player-(\d+)(?:\s|$)/i);
     var explicitSeatIndex = element.getAttribute('data-seat') || element.getAttribute('data-seat-index') || (seatClassMatch && seatClassMatch[1]) || firstReactValue(reactInfo, /(?:seat|position|seatIndex|seat_index)$/i);
     return {
@@ -9099,7 +9516,10 @@
       visualAnchorBox: visualGeometry && visualGeometry.rect ? Object.assign({}, visualGeometry.rect) : null,
       visualAnchorSource: visualGeometry && visualGeometry.source || 'authoritative-seat-fallback',
       visualAnchorReference: visualGeometry && visualGeometry.reference || null,
-      occupied: Boolean(displayedName && playerLink),
+      profilePlayerId: directHrefPlayerId,
+      spanName: span && displayedName,
+      spanPosition: seatClassMatch && Number(seatClassMatch[1]),
+      occupied: Boolean(displayedName && directHrefPlayerId),
       inactive: /(?:sitting\s*out|sit\s*out|away|offline|disconnected|observer)/i.test(textLines.join(' ')),
       visibleStatus: (textLines.find(function (line) { return /(?:sitting\s*out|sit\s*out|away|offline|disconnected|observer)/i.test(line); }) || 'active/occupied'),
       directText: textLines.slice(0, 8).join(' | ').slice(0, 240)
@@ -9110,7 +9530,7 @@
     var seatsByIdentity = new Map();
     var unnamedSeats = [];
     (rawSeats || []).forEach(function (seat) {
-      if (!seat.displayedName) { unnamedSeats.push(seat); return; }
+      if (!seat.displayedName || seat.spanName) { unnamedSeats.push(seat); return; }
       var directIds = Array.from(new Set((seat.directPlayerIds || []).map(String).filter(Boolean))).sort();
       var identityKey = directIds.length
         ? 'player:' + directIds.join('|')
@@ -9142,6 +9562,17 @@
     var rawSeats = elements.map(domSeatCandidate).filter(function (seat) {
       return seat.displayedName || seat.displayedStack !== null || seat.reactPropKeys.length || Object.keys(seat.dataAttributes).length;
     });
+    rawSeats.forEach(function (seat) {
+      if (!seat.spanName) return;
+      var id = legacySourceHasOrderedBaseline && !legacySourceNeedsSnapshot && PokerSeatOverlay.spanSeatPlayer(previousGcSnapshot, registeredSeatViewerId, seat.spanPosition, seat.spanName);
+      var conflict = rawSeats.some(function (other) {
+        return other !== seat && (other.occupied || other.spanName) &&
+          (other.spanPosition === seat.spanPosition || PokerSeatOverlay.exactNameMatch(other.displayedName, seat.spanName));
+      });
+      seat.spanPlayerId = id && !conflict && seat.directPlayerIds.every(function (candidate) { return candidate === id; }) ? id : null;
+      seat.directPlayerIds = seat.spanPlayerId ? [seat.spanPlayerId] : [];
+      seat.occupied = Boolean(seat.spanPlayerId);
+    });
     var seats = distinctDomSeatCandidates(rawSeats);
     seats.forEach(function (seat) { seenDomSeatElementIds.add(seat.elementId); });
     if (seats.length) {
@@ -9169,7 +9600,7 @@
     confirmedSeatMappings.forEach(function (mapping, playerId) {
       var currentStillPresent = seats.some(function (seat) { return seat.elementId === mapping.seatElementId; });
       if (currentStillPresent) return;
-      var matches = seats.filter(function (seat) { return seat.displayedName === mapping.name; });
+      var matches = seats.filter(function (seat) { return seat.occupied && (seat.profilePlayerId || seat.spanPlayerId) === playerId && seat.displayedName === mapping.name; });
       if (matches.length === 1) confirmIdentityMapping(playerId, mapping.name, 'previously confirmed identity reanchored to unique recreated seat', { previousSeatElementId: mapping.seatElementId, reason: reason }, matches[0]);
       else if (!matches.length) console.log('[HUD SEAT OVERLAY] skipped: unconfirmed mapping', { playerId: playerId, name: mapping.name, domSeatIdentifier: mapping.seatElementId, reason: 'previous seat disappeared and no unique matching visible seat exists' });
     });
@@ -9300,7 +9731,7 @@
     if (handAccounting) Object.keys(handAccounting.stagedHands).forEach(function (handId) {
       var hand = handAccounting.stagedHands[handId];
       hand.events.forEach(function (event) { observeIdentity(event, event.player, handId); });
-      Object.keys(hand.participants).forEach(function (name) { observeIdentity(hand.participants[name], name, handId); });
+      Object.values(hand.participants).forEach(function (participant) { observeIdentity(participant, participant.name, handId); });
     });
     function matchesRename(record, name, handId) {
       var id = PokerPlayerProfileShadowStore.livePlayerIdentity(record && record.playerId);
@@ -9324,10 +9755,12 @@
         hand.events = hand.events.map(function (event) {
           return matchesRename(event, event.player, handId) ? Object.assign({}, event, { playerId: String(playerId), player: nextName }) : event;
         });
-        if (hand.participants[previousName] && !hand.participants[nextName] && matchesRename(hand.participants[previousName], previousName, handId)) {
-          hand.participants[nextName] = Object.assign({}, hand.participants[previousName], { playerId: String(playerId), name: nextName });
-          delete hand.participants[previousName];
-        }
+        Object.entries(hand.participants).forEach(function ([key,participant]) {
+          if (!matchesRename(participant,participant.name,handId)) return;
+          var slot = Object.hasOwn(hand.participants,nextName) || nextName === '__proto__' ? key : nextName;
+          if (key !== slot) delete hand.participants[key];
+          hand.participants[slot] = Object.assign({},participant,{playerId:String(playerId),name:nextName});
+        });
       });
     }
     capturedEventSemantics = new Set(liveEvents.concat(handAccounting && PokerHandFinalization.activeHand(handAccounting) ? PokerHandFinalization.activeHand(handAccounting).events : []).map(eventSemanticFingerprint));
@@ -9471,7 +9904,7 @@
     var assignedPlayerIds = new Set();
     result.assignments.forEach(function (assignment) {
       var playerId = String(assignment.player.playerId);
-      var fullName = preferredAssignedDisplayName(assignment.player.name, assignment.seat.displayedName, assignment.methods);
+      var fullName = assignment.seat.spanName || preferredAssignedDisplayName(assignment.player.name, assignment.seat.displayedName, assignment.methods);
       var selectedAnchor = resolveAssignedSeatAnchor(assignment, fullName);
       if (!selectedAnchor) {
         var anchorReason = 'assigned seat has no safe name, stack, or occupied-seat anchor';
@@ -9630,6 +10063,48 @@
       ? 'session-reset' : Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.live)
         ? 'finalized-session-snapshot' : 'session-recovery-checkpoint';
   }
+
+  function collectImmutableSessionObjects(record, depth, objects) {
+    if (depth > 6 || Object.getPrototypeOf(record) !== Object.prototype) return false;
+    objects.push(record);
+    var descriptors = Object.getOwnPropertyDescriptors(record);
+    return Reflect.ownKeys(descriptors).every(function (key) {
+      var field = descriptors[key], value = field.value;
+      if (typeof key !== 'string' || !field.enumerable || !Object.hasOwn(field, 'value')) return false;
+      if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
+          typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) return true;
+      // Finalization owns a detached betting evidence tree. Other legacy
+      // structures continue through the ordinary JSON copy.
+      return value && typeof value === 'object' && (depth > 0 || key === 'evidence') &&
+        collectImmutableSessionObjects(value, depth + 1, objects);
+    });
+  }
+
+  function captureCompatibilitySessionSnapshot(update) {
+    var recovery = Object.assign({}, update);
+    // These arrays are created from the exact sets for this checkpoint.
+    var detachedKeys = [STORAGE_KEYS.finalizedHandIds, STORAGE_KEYS.fingerprints, STORAGE_KEYS.handSignatures];
+    detachedKeys.forEach(function (key) { delete recovery[key]; });
+    delete recovery[STORAGE_KEYS.live];
+    var snapshot = cloneJson(recovery);
+    detachedKeys.forEach(function (key) {
+      if (!Object.hasOwn(update, key)) return;
+      var values = update[key];
+      snapshot[key] = values.every(function (value) { return typeof value === 'string'; }) ? values.slice() : cloneJson(values);
+    });
+    if (Object.hasOwn(update, STORAGE_KEYS.live)) snapshot[STORAGE_KEYS.live] = update[STORAGE_KEYS.live].map(function (event) {
+      if (!event || typeof event !== 'object') return JSON.parse(JSON.stringify([event]))[0];
+      if (immutableSessionEvents.has(event)) return event;
+      var objects = [];
+      if (collectImmutableSessionObjects(event, 0, objects)) {
+        objects.forEach(function (object) { Object.freeze(object); });
+        immutableSessionEvents.add(event);
+        return event;
+      }
+      return cloneJson(event);
+    });
+    return snapshot;
+  }
   function writeAuthoritativeStorageSnapshot(update, revision, callback, queueEvidence) {
     if (!ownsRuntimeController()) { callback(new Error("superseded content controller")); return; }
     Object.keys(careerPendingStorageUpdates).forEach(function (key) { update[key] = careerPendingStorageUpdates[key]; });
@@ -9658,12 +10133,26 @@
     sessionContextState = Array.isArray(addedHandEvents)
       ? PokerFilteredStats.appendSessionContextHand(sessionContextState, addedHandEvents)
       : PokerFilteredStats.rebuildSessionContexts(liveEvents);
-    finalizedSessionRevision = PokerSessionStatsCache.advance(sessionStatsCache, reason || 'authoritative finalized-session data changed');
+    finalizedSessionRevision = PokerSessionStatsCache.advance(sessionStatsCache, reason || 'authoritative finalized-session data changed',
+      Array.isArray(addedHandEvents) ? function (query, previous) {
+        if (query.kind !== 'exact-player-stats') return undefined;
+        var playerId = query.playerId;
+        var playerName = query.playerName;
+        var participated = addedHandEvents.some(function (event) {
+          var eventId = event.playerId == null ? '' : String(event.playerId);
+          return playerId && eventId ? eventId === playerId : event.player === playerName;
+        });
+        if (!participated) return previous;
+        var hand = PokerStats.computePlayerStatsByIdentity(addedHandEvents, playerId, playerName);
+        var total = PokerStats.combinePlayerStats(playerName, [previous, hand]);
+        if (playerId) total.playerId = playerId;
+        return total;
+      } : null);
     return finalizedSessionRevision;
   }
 
   function cachedSessionPlayerStats(playerId, playerName) {
-    var stableId = playerId === null || playerId === undefined || String(playerId) === '' ? 'legacy-name:' + String(playerName || '') : String(playerId);
+    var stableId = playerId == null ? '' : String(playerId);
     return PokerSessionStatsCache.get(sessionStatsCache, {
       kind: 'exact-player-stats', playerId: stableId, playerName: String(playerName || '')
     }, function () {
@@ -9973,11 +10462,12 @@
       reason: reason || (activeHandState ? 'active-hand recovery checkpoint' : 'hand-accounting checkpoint')
     });
     if (plan.includesFinalized) {
-      preflopDebug('persistence-save', { storageKey: STORAGE_KEYS.live, savedCounters: preflopEventSnapshots(liveEvents) });
-      showdownDebug('persistence-save', { storageKey: STORAGE_KEYS.live, events: showdownEventSnapshots(liveEvents), phase: 'queued' });
+      preflopDebug('persistence-save', () => ({ storageKey: STORAGE_KEYS.live, savedCounters: preflopEventSnapshots(liveEvents) }));
+      showdownDebug('persistence-save', () => ({ storageKey: STORAGE_KEYS.live, events: showdownEventSnapshots(liveEvents), phase: 'queued' }));
     }
     queueAuthoritativeStorageSnapshot(plan.payload, function (storageError) {
       PokerSessionRuntime.completePersistence(sessionPersistencePlanner, plan, storageError);
+      if (plan.includesFinalized) recordSourceFlight('session-write', { revision: plan.finalizedRevision, outcome: storageError ? 'failed' : 'acknowledged' });
       if (plan.includesFinalized) showdownDebug('persistence-save-complete', {
         storageKey: STORAGE_KEYS.live,
         finalizedRevision: plan.finalizedRevision,
@@ -10240,6 +10730,7 @@
       return careerIndexedService.append(careerRecord);
     }).then(async function (indexedResult) {
       careerCommitAcknowledged = Boolean(indexedResult.accepted || indexedResult.duplicate);
+      recordSourceFlight('career-write', { hand: careerRecord.authoritativeHandId, outcome: indexedResult.accepted ? 'acknowledged' : indexedResult.duplicate ? 'duplicate' : 'rejected' });
       if (!ownsRuntimeController()) return indexedResult;
       if (indexedResult.accepted) careerDiagnostics.accepted += 1;
       else if (indexedResult.duplicate) careerDiagnostics.duplicates += 1;
@@ -10275,6 +10766,7 @@
       else if (indexedResult.duplicate) invalidateLeaderboardCareerStats(careerRecord.players.map(function (entry) { return entry.playerId; }), 'confirmed Career outbox replay');
       return indexedResult;
     }).catch(function (error) {
+      recordSourceFlight('career-write', { hand: careerRecord.authoritativeHandId, outcome: careerCommitAcknowledged ? 'acknowledged-cleanup-failed' : 'unconfirmed' });
       if (isInvalidatedExtensionContext(error)) stopInvalidatedExtensionContext('career-persistence');
       if (!careerCommitAcknowledged) careerDiagnostics.rejected += 1;
       careerDiagnostics.lastPersistenceFailure = { outboxAcknowledged: outboxAcknowledged, careerCommitAcknowledged: careerCommitAcknowledged,
@@ -10320,6 +10812,7 @@
         return enqueueIndexedCareerRecord(careerRecord, false);
       }
       var appendResult = PokerCareerContributionStore.append(careerStoreState, careerRecord);
+      recordSourceFlight('career-write', { hand: careerRecord.authoritativeHandId, outcome: appendResult.accepted ? 'acknowledged' : appendResult.duplicate ? 'duplicate' : 'rejected' });
       if (appendResult.accepted) {
         Object.assign(careerPendingStorageUpdates, appendResult.storageUpdate);
         careerDiagnostics.accepted += 1;
@@ -10577,6 +11070,12 @@
       else if (!result.committed) sessionGameplayDiagnostic.finalized(sessionGameplayDiagnosticScope(), result, [], sessionParticipationReducers);
       else sessionGameplayDiagnostic.reject();
     }
+    recordSourceFlight('finalization', { hand: handId, outcome: result.committed ? (result.reconciled ? 'reconciled' : 'committed') : result.duplicate ? 'duplicate' : result.withheld ? 'withheld' : 'discarded',
+      reason: result.hand && result.hand.sourceCoverageFailure === 'SOURCE_FRAME_REPLACED' ? 'source-frame-replaced' :
+        result.hand && result.hand.sourceCoverageFailure === 'SOURCE_PREDECESSOR_MISMATCH' ? 'source-predecessor-mismatch' :
+        result.hand && result.hand.sourceCoverageFailure === 'REGISTRATION_REPLACED_HAND' ? 'registration-replaced-owner' :
+        result.committed ? undefined : 'statistical-coverage-incomplete'
+    });
     if (result.committed) advanceFinalizedSessionRevision(result.reconciled ? 'finalized hand reconciliation' : 'finalized hand commit',
       !result.reconciled && finalizedRange ? handAccounting.finalizedEvents.slice(finalizedRange.start, finalizedRange.start + finalizedRange.length) : null);
     if (result.discarded) {
@@ -10590,6 +11089,10 @@
       PokerInterruptedHandRecovery.finalize(interruptedHandRecoveryState, handId);
       refreshShadowProfiles('finalized-hand-commit', handAccounting.finalizedEvents);
       refreshOpenPlayerDashboardSessionAfterCommit(result, finalizedRange);
+      if (!result.reconciled && initialExcludedHandId) {
+        initialExcludedHandId = null;
+        updateHealthPanel();
+      }
     }
     traceFirstHandLifecycle('finalizationDecisions', {
       handId: String(handId),
@@ -10613,7 +11116,7 @@
       capturedSemanticCount: capturedEventSemantics.size,
       handSignatureCount: socketHandSignatures.size
     });
-    var tracePlayerNames = result.hand && result.hand.participants ? Object.keys(result.hand.participants) : [];
+    var tracePlayerNames = result.hand && result.hand.participants ? Object.values(result.hand.participants).map(function (player) { return player.name; }) : [];
     var displayedHandsByPlayer = {};
     if (PokerHudDiagnostics.enabled('deep')) tracePlayerNames.forEach(function (playerName) { displayedHandsByPlayer[playerName] = PokerStats.computePlayerStats(handAccounting.finalizedEvents, playerName).handsPlayed; });
     traceFirstHandLifecycle('statsIncrements', {
@@ -10640,7 +11143,7 @@
         finalizedHandIds: handAccounting ? Array.from(handAccounting.finalizedHandIds) : []
       });
     }
-    if (handAccounting && handAccounting.finalizedHandIds.has(String(handId)) && !walkTraceEmittedHandIds.has(String(handId))) recordFinalizedWalkTrace(result, String(handId), reason);
+    if (PokerHudDiagnostics.enabled('deep') && handAccounting && handAccounting.finalizedHandIds.has(String(handId)) && !walkTraceEmittedHandIds.has(String(handId))) recordFinalizedWalkTrace(result, String(handId), reason);
     var commitRegressions = commitContext && Array.isArray(commitContext.beforeEvents)
       ? counterRegressionsBetweenEventSets(commitContext.beforeEvents, handAccounting && handAccounting.finalizedEvents || liveEvents)
       : [];
@@ -10736,6 +11239,7 @@
     }
     if (!handId || !playerName || !handAccounting) return false;
     var result = PokerHandFinalization.addParticipant(handAccounting, String(handId), { playerId: playerId, name: playerName, evidence: evidence, status: status, timestamp: timestamp });
+    recordSourceFlight('participant', { hand: handId, player: playerId, included: Boolean(result.included) });
     var details = { playerId: playerId, name: playerName, evidence: evidence, status: status, handId: String(handId) };
     if (result.included) console.log('[HUD PARTICIPANT] included', details);
     else console.log('[HUD PARTICIPANT] excluded', Object.assign(details, { reason: result.reason }));
@@ -10743,12 +11247,46 @@
     return result.included;
   }
 
-  function withholdIncompleteMappedHand(handId) {
+  function withholdIncompleteMappedHand(handId, bountyIntervalClosed, bountyFoldoutOnly) {
     var hand=handAccounting && handAccounting.stagedHands[String(handId)];
     if(!hand)return null;
-    var coverage=PokerSemanticHandLedger.statisticalCoverage(semanticLedgerState,handId);
+    var coverageChecks = sourceFlightRecorder && sourceFlightRecorder.active() ? [] : null;
+    var coverage=PokerSemanticHandLedger.statisticalCoverage(semanticLedgerState,handId,hand.events,coverageChecks,bountyIntervalClosed,bountyFoldoutOnly);
+    var certified = semanticLedgerState.activeHands[String(handId)]?.postedOpening;
+    var rosterMismatch = false;
+    if (certified) {
+      var stagedIds = new Set(Object.values(hand.participants).map(player => player.playerId));
+      rosterMismatch = stagedIds.size !== certified.clockwise.length || !certified.clockwise.every(id => stagedIds.has(id));
+    }
+    // An early foldout check cannot discard a hand still waiting for
+    // additional settlement evidence or the ordinary next-deal decision.
+    if (bountyFoldoutOnly && (!coverage.applicable || !coverage.supported || hand.sourceCoverageFailure || rosterMismatch))
+      return {committed:false,deferred:true,addedEvents:[]};
+    if (rosterMismatch) hand.sourceCoverageFailure = 'CONFLICTING_DEALT_PARTICIPATION';
     if(!hand.sourceCoverageFailure && (!coverage.applicable || coverage.supported))return null;
     var reason=hand.sourceCoverageFailure || coverage.reasons.join(', ');
+    if (sourceFlightRecorder && sourceFlightRecorder.active()) {
+      var retained = semanticLedgerState.activeHands[String(handId)];
+      var opening = retained && retained.observations[0];
+      var first = opening && opening.currentState || {};
+      var posted = opening && opening.patch && opening.patch.tB;
+      var small = first.tB && first.tB[first.sBPI], big = first.tB && first.tB[first.bBPI];
+      recordSourceFlight('decision', { hand:handId, outcome:'withheld',
+        reason:hand.sourceCoverageFailure==='SOURCE_FRAME_REPLACED'?'source-frame-replaced':
+          hand.sourceCoverageFailure==='SOURCE_PREDECESSOR_MISMATCH'?'source-predecessor-mismatch':
+          hand.sourceCoverageFailure==='REGISTRATION_REPLACED_HAND'?'registration-replaced-owner':
+          hand.sourceCoverageFailure || coverage.reasons[0] || 'statistical-coverage-incomplete', coverageReasons:coverage.reasons, coverageChecks:coverageChecks,
+        decisionGap:coverage.decisionGap,
+        baselinePreflop:Array.isArray(first.gT) && first.gT[1]===0, baselinePotZero:first.pot===0,
+        baselineWagerMapPresent:Boolean(first.tB && typeof first.tB === 'object' && !Array.isArray(first.tB)),
+        openingBlindPostsSupplied:Boolean(posted && Number.isFinite(posted[first.sBPI]) && posted[first.sBPI] > 0 &&
+          Number.isFinite(posted[first.bBPI]) && posted[first.bBPI] > 0),
+        baselineSmallBlindPositive:Number.isFinite(small) && small>0,
+        baselineBigBlindOrdered:Number.isFinite(big) && big>=small,
+        baselineBlindConfigMatches:(first.smallBlind===undefined || first.smallBlind===small) && (first.bigBlind===undefined || first.bigBlind===big),
+        baselineExtraWagers:Object.keys(first.tB || {}).some(function(id){return id!==first.sBPI && id!==first.bBPI && Number.isFinite(first.tB[id]) && first.tB[id]>0;})
+      });
+    }
     var source=(hand.recoveryMetadata && hand.recoveryMetadata.fingerprint || {}).explicitHandId;
     if(source){socketHandSignatures.add(gameSessionKey+'|source-withheld:'+source);persistHandSignatures();}
     legacyReliabilityNotice='Hand statistics withheld because action coverage is incomplete ('+reason+'). Earlier saved hands are unchanged.';
@@ -10795,7 +11333,7 @@
       previousHandId: previousGcSnapshot ? findHandIdentifier(previousGcSnapshot) : null,
       finalizedHandIdsBefore: Array.from(handAccounting.finalizedHandIds)
     });
-    var withheld = withholdIncompleteMappedHand(handId);
+    var withheld = withholdIncompleteMappedHand(handId, context.bountyIntervalClosed, context.bountyFoldoutOnly);
     if (withheld) return withheld;
     var result = PokerHandFinalization.commitHand(handAccounting, String(handId), reason, timestamp, { observeEventSources: sessionGameplayDiagnosticEnabled || Boolean(sessionProducerProtocolClient) });
     applyHandCommitResult(result, String(handId), reason, context);
@@ -11000,7 +11538,9 @@
   function refreshHud() {
     if (!ownsRuntimeController()) return;
     pipelineHealth.hudRefreshRequests += 1;
-    chrome.storage.local.get(Object.values(STORAGE_KEYS), function (saved) {
+    var displayKeys = [STORAGE_KEYS.mode, STORAGE_KEYS.displayMode, STORAGE_KEYS.showOverlayBoxes];
+    if (!isPokerNowPage) displayKeys.push(STORAGE_KEYS.session, STORAGE_KEYS.allTime);
+    chrome.storage.local.get(displayKeys, function (saved) {
       try {
         ensureUiShells(saved, 'refresh before full render');
         render(saved);
@@ -11116,7 +11656,8 @@
   }
 
   function eventSemanticFingerprint(event) {
-    return [event.handId, event.player, event.action, event.street, event.amount].join('|');
+    var id = PokerPlayerProfileShadowStore.livePlayerIdentity(event.playerId);
+    return JSON.stringify([event.handId, id ? ['id',id] : ['name',event.player], event.action, event.street, event.amount]);
   }
 
   function isInjectedTestEvent(event) {
@@ -11154,6 +11695,7 @@
 
   function discoverLocalHostIdentity(eventName, payload) {
     if (String(eventName || '').toLowerCase() !== 'registered' || !payload || typeof payload !== 'object') return;
+    registeredSeatViewerId = payload.currentPlayer && typeof payload.currentPlayer.id === 'string' ? payload.currentPlayer.id : null;
     var currentPlayer = firstObjectByKeyPattern(payload, /^currentPlayer$/i);
     var localId = currentPlayer && (currentPlayer.id || currentPlayer._id || currentPlayer.playerId || currentPlayer.player_id);
     var ownerId = findFirstScalarByKeys(payload, ['ownerID', 'ownerId', 'owner_id']);
@@ -11203,6 +11745,7 @@
       verifiedInactiveReason: command === 'pause' ? 'verified outgoing host UP Pause command' : null,
       verifiedActiveReason: command === 'resume' ? 'verified outgoing host UR Resume command' : null,
       gamePaused: command === 'pause',
+      currentPauseObserved: command === 'pause',
       authoritativePauseState: application.nextState,
       authoritativePauseEvidence: application.evidence,
       localLifecycleCommand: hostControlTraceState.activeLocalCommand,
@@ -11352,6 +11895,7 @@
       verifiedInactiveReason: paused ? signal.reason : null,
       verifiedActiveReason: paused ? null : signal.reason,
       gamePaused: paused,
+      currentPauseObserved: paused,
       authoritativePauseState: authoritativeState,
       authoritativePauseEvidence: authoritativeEvidence,
       localLifecycleCommand: hostControlTraceState.activeLocalCommand,
@@ -11445,6 +11989,21 @@
     return record;
   }
 
+  function matchesHudStatusSocket(frame) {
+    return Boolean(hudStatusSocket && frame &&
+      hudStatusSocket.hookInstanceId === frame.hookInstanceId && hudStatusSocket.socketId === frame.socketId);
+  }
+
+  // Only source-qualified state can bind the status badge to a new socket.
+  function observeHudStatusSocket(replaceSocket) {
+    var frame = currentSocketFrameContext;
+    if (!frame || !frame.hookInstanceId || !frame.socketId) return !hudStatusSocket;
+    if (!hudStatusSocket || replaceSocket) {
+      hudStatusSocket = { hookInstanceId: frame.hookInstanceId, socketId: frame.socketId, socketUrl: frame.socketUrl };
+    }
+    return matchesHudStatusSocket(frame);
+  }
+
   function handlePageBridgeMessage(messageEvent) {
     if (!ownsRuntimeController()) return;
     try {
@@ -11481,6 +12040,11 @@
         return;
       }
       if (!frame || frame.source !== 'pokernow-stats-hud-main') return;
+      if (frame.type === 'websocket-source-close') {
+        if (matchesHudStatusSocket(frame)) recordSourceFlight('transport', { socket: frame.hookInstanceId + '|' + frame.socketId, event: 'close' });
+        if (matchesHudStatusSocket(frame)) reconcileHudRuntimeStatus({ transportDisconnected: true, reason: 'socket-disconnected' });
+        return;
+      }
       if (frame.type === 'pause-diagnostic-event') {
         if (pauseLifecycleCaptureEnabled && frame.entry) {
           PokerPauseDiagnosticCapture.recordEntry(pauseDiagnosticCaptureState, Object.assign({}, frame.entry, { payloadDetails: frame.entry.payload }));
@@ -11511,6 +12075,9 @@
         return;
       }
       if (frame.type !== 'websocket-frame') return;
+      if (sourceFlightRecorder && sourceFlightRecorder.active() && !initializationReplayActive) {
+        sourceFlightRecorder.observeRelay(frame.hookInstanceId, frame.framesCaptured, frame.direction, document.visibilityState, frame.capturedAt, Date.now());
+      }
       PokerPauseLifecycleCapture.setHookInstance(pauseLifecycleCaptureState, frame.hookInstanceId);
       var startupHold = PokerFirstHandLifecycle.holdFrame(firstHandLifecycle, frame, Date.now());
       if (startupHold.queued) {
@@ -11560,14 +12127,28 @@
       if (transport.controlPacket) {
         if (sessionGcPlanningSelected() && frame.direction === 'incoming' && /^(?:open|close)$/.test(transport.engineIoPacketType) &&
             handAccounting && (PokerHandFinalization.activeHand(handAccounting) || handAccounting.finalizedHandIds.size)) sessionGcActionSuspended = true;
+        if (matchesHudStatusSocket(frame)) recordSourceFlight('transport', { socket: frame.hookInstanceId + '|' + frame.socketId, event: transport.engineIoPacketType });
         console.log('[HUD TRANSPORT] Engine.IO control packet handled', { frameId: frame.frameId, type: transport.engineIoPacketType, rawPrefix: transport.rawPrefix });
-        if (transport.engineIoPacketType === 'close') reconcileHudRuntimeStatus({ transportDisconnected: true, reason: 'socket-disconnected' });
-        else if (transport.engineIoPacketType === 'open') reconcileHudRuntimeStatus({ transportDisconnected: false, reason: 'socket-connected' });
+        if (frame.direction === 'incoming') {
+          var sourceSocket = matchesHudStatusSocket(frame);
+          if (sourceSocket && transport.engineIoPacketType === 'close') {
+            reconcileHudRuntimeStatus({ transportDisconnected: true, reason: 'socket-disconnected' });
+          } else if (hudRuntimeStatusState.transportDisconnected && hudStatusSocket &&
+            hudStatusSocket.socketUrl && hudStatusSocket.socketUrl === frame.socketUrl && transport.engineIoPacketType === 'open' &&
+            transport.enginePayload && typeof transport.enginePayload.sid === 'string') {
+            reconcileHudRuntimeStatus({ transportDisconnected: false, resetSourceFreshness: true, reason: 'socket-connected' });
+          } else if (sourceSocket && /^(?:ping|pong)$/.test(transport.engineIoPacketType)) {
+            reconcileHudRuntimeStatus({ sourceTransportObserved: true, reason: 'source-heartbeat' });
+          }
+        }
         completeRawPauseLifecycleFrame(frame, transport, null, null, 'Engine.IO control packet; not a Socket.IO lifecycle event');
         return;
       }
       var packet = transport.binaryAttachment ? consumeBinaryTransport(transport, frame) : transport.socketPacket;
       if (!transport.decodedSuccessfully || (!packet && !transport.binaryAttachment)) {
+        if (frame.direction === 'incoming' && matchesHudStatusSocket(frame)) {
+          recordSourceFlight('input', { reason: 'source-packet-undecodable' });
+        }
         if (sessionGcPlanningSelected() && frame.direction === 'incoming' && handAccounting && (PokerHandFinalization.activeHand(handAccounting) || handAccounting.finalizedHandIds.size)) sessionGcActionSuspended = true;
         setPipelineFailure('stage 3: Socket.IO packet could not be decoded', { frameId: frame.frameId, transport: transport, rawFrame: rawFrame });
         completeRawPauseLifecycleFrame(frame, transport, null, null, 'Socket.IO decoder failed');
@@ -11627,6 +12208,9 @@
       }
       recordWalkDiagnosticTransportPacket(frame, packet);
       if (frame.direction !== 'incoming') {
+        if (packet.eventName === 'action' && packet.payload && packet.payload.type === 'RUP') {
+          recordSourceFlight('transport', { event: 'rup-request', reason: 'client-requested-resync' });
+        }
         var outgoingHostControlRecord = recordOutgoingHostControl(frame, packet);
         PokerNowLifecycleSignal.recordEventName(rawLifecycleTraceState, {
           frameId: frame.frameId,
@@ -11662,6 +12246,11 @@
       currentSocketFrameContext = {
         source: 'websocket',
         frameId: frame.frameId,
+        hookInstanceId: frame.hookInstanceId,
+        socketId: frame.socketId,
+        socketUrl: frame.socketUrl,
+        receiptSequence: frame.framesCaptured,
+        receivedAt: frame.capturedAt,
         eventName: packet.eventName,
         socketEventName: packet.eventName,
         namespace: packet.namespace,
@@ -11677,7 +12266,14 @@
       pipelineHealth.rawTbTransitionsSeen = tbTraceState.rawTransitions;
       updateHealthPanel();
       console.log('[HUD TB TRACE] raw', rawTbTrace);
+      if (sourceFlightRecorder && sourceFlightRecorder.active()) {
+        sourceFlightRecorder.observePacket(frame.hookInstanceId, frame.socketId, packet.eventName,
+          packet.eventName === 'registered' ? packet.payload?.gameState : packet.payload);
+      }
       var gameStateContribution = findGameStateContribution(packet.eventName, packet.payload);
+      if (!gameStateContribution && /^(registered|gc|rup)$/i.test(packet.eventName)) {
+        recordSourceFlight('input', { event: packet.eventName.toLowerCase(), reason: 'source-state-not-selected' });
+      }
       var rawLifecycleRecord = PokerNowLifecycleSignal.recordPatch(rawLifecycleTraceState, {
         frameId: frame.frameId,
         eventName: packet.eventName,
@@ -11711,11 +12307,22 @@
         contributesToGameState: Boolean(gameStateContribution),
         contribution: gameStateContribution
       });
+      var viewerSeatedAtRegistration = null;
+      if (sourceFlightRecorder && sourceFlightRecorder.active() && packet.eventName === 'registered' &&
+          gameStateContribution && gameStateContribution.path === '$.gameState') {
+        var viewerId = packet.payload.currentPlayer && packet.payload.currentPlayer.id;
+        var registeredSeats = gameStateContribution.patch.seats;
+        if (typeof viewerId === 'string' && viewerId && viewerId !== '<D>' && Array.isArray(registeredSeats) &&
+            registeredSeats.every(function (s) { return Array.isArray(s) && s.length === 2 && Number.isInteger(s[0]) && typeof s[1] === 'string' && s[1] && s[1] !== '<D>'; })) {
+          viewerSeatedAtRegistration = registeredSeats.some(function (s) { return s[1] === viewerId; });
+        }
+      }
       var gameStateDiff = gameStateContribution ? processGcSnapshot(gameStateContribution.patch, {
         frameId: frame.frameId,
         eventName: packet.eventName,
         contributionPath: gameStateContribution.path,
         contributionScore: gameStateContribution.score,
+        viewerSeatedAtRegistration: viewerSeatedAtRegistration,
         completedFromBinary: Boolean(packet.completedFromBinary)
       }) : { events: [], unchanged: false };
       var rawLifecycleCaptureRecognizer = (
@@ -11783,8 +12390,11 @@
         settlementFinalizationResult = finalizeStatsHand(gameStateDiff.finalizeHandId, gameStateDiff.finalizeReason || 'socket settlement/gameResult', Date.now(), Object.assign({}, currentSocketFrameContext, {
           settlementSummary: gameStateDiff.settlementSummary || currentSocketFrameContext.settlementSummary,
           authoritativeHandId: gameStateDiff.authoritativeHandId || null,
-          showdownFinalizationReady: true
+          showdownFinalizationReady: true,
+          bountyFoldoutOnly: gameStateDiff.bountyFoldoutOnly
         }));
+        if (settlementFinalizationResult?.deferred && gameStateDiff.finalizationDeferredReason)
+          recordSourceFlight('decision',{hand:gameStateDiff.finalizeHandId,outcome:'provisional',reason:'awaiting-bounty-close'});
         if (settlementFinalizationResult && settlementFinalizationResult.committed) PokerOwnedHandReloadContinuity.markFinalized(ownedHandReloadContinuityState, Date.now());
       }
       if (settlementOrderingTrace) {
@@ -11792,7 +12402,8 @@
           committed: Boolean(settlementFinalizationResult.committed),
           duplicate: Boolean(settlementFinalizationResult.duplicate),
           discarded: Boolean(settlementFinalizationResult.discarded),
-          reason: settlementFinalizationResult.reason || null
+          reason: settlementFinalizationResult.reason || gameStateDiff.finalizationDeferredReason || null,
+          provisional: settlementFinalizationResult.deferred === true
         } : {
           committed: false,
           provisional: Boolean(gameStateDiff.finalizationDeferredReason),
@@ -12695,6 +13306,49 @@
     return { events: [], unchanged: false, planId: input.planId, coverage: input.participation === 'COMPLETE_FRESH_START_ONLY' ? 'COMPLETE_POPULATED_GC_START_ONLY' : 'COMPLETE_PREFLOP_GC_ACTION_OR_TURN_ONLY' };
   }
 
+  // Connection evidence is independent of whether this frame can finalize a hand.
+  function observeHudSourceBaseline(snapshot, eventName) {
+    if (!observeHudStatusSocket(true)) return;
+    var players = diagnosticPlayerStates(snapshot);
+    var eligible = players.filter(function (player) { return player.activeInGame; }).length;
+    var signal = PokerNowLifecycleSignal.normalize({
+      eventName: eventName, currentPatch: snapshot, mergedState: snapshot,
+      eligiblePlayerCount: eligible,
+      occupiedPlayerCount: players.filter(function (player) { return player.occupied; }).length
+    });
+    reconcileHudRuntimeStatus({
+      tableStatus: signal.rawStatus, tableClassification: signal.classification,
+      lifecycleConfidence: signal.confidence, lifecycleEvidence: { normalized: signal },
+      waitingToStart: signal.classification === 'waiting',
+      gamePaused: signal.classification === 'paused',
+      gameStopped: signal.classification === 'stopped',
+      gameBroken: signal.classification === 'broken',
+      eligiblePlayerCount: eligible, freshGameState: true, transportDisconnected: false,
+      sourceUnverified: false, reason: 'qualified-source-baseline'
+    });
+  }
+
+  // Legacy action inference retains explicit wager deletions. A full client
+  // snapshot at the same clock can omit exactly those cleared wager entries.
+  function sameSourceReplacement(previous, replacement) {
+    function equal(left, right, level) {
+      if (left === right) return true;
+      if (!left || !right || typeof left !== 'object' || typeof right !== 'object' ||
+          Array.isArray(left) !== Array.isArray(right)) return false;
+      var keys = Object.keys(left).filter(function (key) {
+        if (level === 'root' && key === 'r') return false;
+        return level !== 'wagers' || left[key] !== '<D>' || Object.prototype.hasOwnProperty.call(right, key);
+      });
+      var otherKeys = Object.keys(right).filter(function (key) { return level !== 'root' || key !== 'r'; });
+      return keys.length === otherKeys.length && keys.every(function (key) {
+        return Object.prototype.hasOwnProperty.call(right, key) &&
+          equal(left[key], right[key], level === 'root' && key === 'tB' && !Array.isArray(left[key]) ? 'wagers' : null);
+      });
+    }
+    return previous && Number.isSafeInteger(previous.now) && previous.now === replacement.now &&
+      equal(previous, replacement, 'root');
+  }
+
   function processGcSnapshot(payload, contributionMetadata) {
     if (sessionGcPlanningSelected()) return processPlannedGcSnapshot(payload, contributionMetadata);
     if (sessionPreAcceptanceSelected()) return { events: [], unchanged: true, acceptance: refuseSessionAcceptance('MERGED_GC_EFFECT_PLAN_UNAVAILABLE') };
@@ -12715,13 +13369,113 @@
     var previousSnapshot = previousGcSnapshot;
     var sourceRegistration = contributionMetadata && contributionMetadata.eventName === 'registered';
     var currentSnapshot = previousSnapshot && !sourceRegistration ? PokerTbTrace.mergeSnapshot(previousSnapshot, incomingPatch) : cloneJson(incomingPatch);
-    if (sourceRegistration) legacySourceNeedsSnapshot = false;
-    if (contributionMetadata && (contributionMetadata.eventName==='rup' || contributionMetadata.eventName==='gC' && incomingPatch.r)) {
+    var frame = currentSocketFrameContext;
+    var sourceSocket = frame && frame.hookInstanceId && frame.socketId && JSON.stringify([frame.hookInstanceId, frame.socketId]);
+    var sourceReplacement = contributionMetadata && (contributionMetadata.eventName === 'rup' ||
+      contributionMetadata.eventName === 'gC' && incomingPatch.r);
+    var qualifiedBaseline = (sourceRegistration || sourceReplacement) &&
+      contributionMetadata.contributionPath === (sourceRegistration ? '$.gameState' : '$') &&
+      Number.isSafeInteger(incomingPatch.now) && incomingPatch.now >= 0 && Array.isArray(incomingPatch.gT) &&
+      incomingPatch.players && typeof incomingPatch.players === 'object' && !Array.isArray(incomingPatch.players);
+    if (sourceSocket && (qualifiedBaseline || !sourceRegistration && !sourceReplacement &&
+        sourceSocketForSnapshot.get(previousSnapshot) === sourceSocket && previousSnapshot.now === incomingPatch.pre)) {
+      sourceSocketForSnapshot.set(currentSnapshot, sourceSocket);
+      sourceSocketForSnapshot.set(incomingPatch, sourceSocket);
+    }
+    var diagnosticActive = sourceFlightRecorder && sourceFlightRecorder.active();
+    var identityFailures = diagnosticActive ? [] : null;
+    var mappedSource = PokerInterruptedHandRecovery.pokerNowHandIdentity(currentSnapshot, identityFailures);
+    var freshMappedDeal = mappedSource && incomingPatch.hI === mappedSource.handId && Array.isArray(incomingPatch.gT) &&
+      incomingPatch.gT[0] === 1 && incomingPatch.gT[1] === 0 && Array.isArray(incomingPatch.iHPI);
+    var priorClock = previousSnapshot && Object.prototype.hasOwnProperty.call(previousSnapshot, 'now');
+    var orderedDelta = contributionMetadata && contributionMetadata.eventName === 'gC' && !incomingPatch.r &&
+      (Object.prototype.hasOwnProperty.call(incomingPatch, 'pre') || legacySourceHasOrderedBaseline ||
+        priorClock && Object.prototype.hasOwnProperty.call(previousSnapshot, 'pre'));
+    var orderedSocket = orderedDelta && legacySourceHasOrderedBaseline && sourceSocket &&
+      sourceSocketForSnapshot.get(previousSnapshot) === sourceSocket && matchesHudStatusSocket(frame) &&
+      !hudRuntimeStatusState.transportDisconnected ? sourceSocket : null;
+    var openingFailures = diagnosticActive ? [] : null;
+    var postedOpening = freshMappedDeal && orderedSocket && !legacySourceNeedsSnapshot
+      ? PokerSemanticHandLedger.verifiedPostedOpening(previousSnapshot, incomingPatch, currentSnapshot, openingFailures) : null;
+    if (diagnosticActive) {
+      var flightFrame = currentSocketFrameContext || {};
+      var openingFacts = null;
+      if (contributionMetadata && contributionMetadata.eventName === 'gC' && !sourceReplacement &&
+          typeof incomingPatch.hI === 'string' && incomingPatch.hI !== '<D>' &&
+          (incomingPatch.hI !== previousSnapshot?.hI || incomingPatch.gT?.[0] === 1 && incomingPatch.gT[1] === 0)) {
+        openingFacts = {
+          patchPotKind: diagnosticAmountKind(incomingPatch.pot), mergedPotKind: diagnosticAmountKind(currentSnapshot.pot),
+          priorPotKind: diagnosticAmountKind(previousSnapshot ? previousSnapshot.pot : undefined),
+          anteKind: diagnosticAmountKind(currentSnapshot.ante), occupiedSeats: pipelineHealth.visibleOccupiedSeats,
+          withheldAssignments: pipelineHealth.assignmentsWithheld,
+          identityFailures: identityFailures, openingFailures: openingFailures,
+          outsiderCardPatchEvidence: Object.entries(incomingPatch.pC || {}).some(([id,row]) =>
+            Array.isArray(incomingPatch.iHPI) && !incomingPatch.iHPI.includes(id) && PokerSemanticHandLedger.suppliedCardEvidence(row)),
+          outsiderCardCarryover: Object.entries(currentSnapshot.pC || {}).some(([id,row]) =>
+            Array.isArray(incomingPatch.iHPI) && !incomingPatch.iHPI.includes(id) && PokerSemanticHandLedger.suppliedCardEvidence(row) &&
+            !PokerSemanticHandLedger.suppliedCardEvidence(incomingPatch.pC?.[id])),
+          proofEvaluated: Boolean(freshMappedDeal && orderedSocket && !legacySourceNeedsSnapshot),
+          proofFreshDeal: Boolean(freshMappedDeal), proofOrderedDelta: Boolean(orderedDelta),
+          proofOrderedBaseline: Boolean(legacySourceHasOrderedBaseline), proofSocketPresent: Boolean(sourceSocket),
+          proofSameSocket: Boolean(sourceSocket && sourceSocketForSnapshot.get(previousSnapshot) === sourceSocket),
+          proofStatusSocket: Boolean(matchesHudStatusSocket(frame)), proofConnected: !hudRuntimeStatusState.transportDisconnected,
+          extraWagerSupplied: Object.entries(incomingPatch.tB || {}).some(([id,v]) =>
+            id !== currentSnapshot.sBPI && id !== currentSnapshot.bBPI && Number.isFinite(v) && v > 0),
+          extraWagerInherited: Object.entries(currentSnapshot.tB || {}).some(([id,v]) => id !== currentSnapshot.sBPI &&
+            id !== currentSnapshot.bBPI && Number.isFinite(v) && v > 0 && !Object.hasOwn(incomingPatch.tB || {},id)),
+          fractionalAnte: Number.isFinite(currentSnapshot.ante) && !Number.isInteger(currentSnapshot.ante),
+          centsMode: typeof currentSnapshot.cM === 'boolean' ? currentSnapshot.cM : null,
+          bountyConfigKind: diagnosticAmountKind(currentSnapshot.sevenDeuceBounty)
+        };
+      }
+      recordSourceFlight('source', Object.assign({
+        socket: String(flightFrame.hookInstanceId || '') + '|' + String(flightFrame.socketId || ''),
+        event: String(contributionMetadata && contributionMetadata.eventName || '').toLowerCase(),
+        hand: currentSnapshot.hI, now: incomingPatch.now, pre: incomingPatch.pre,
+        previousClock: previousSnapshot && previousSnapshot.now,
+        receivedAt: flightFrame.receivedAt, sequence: flightFrame.receiptSequence,
+        phase: Array.isArray(incomingPatch.gT) ? incomingPatch.gT[1] : null,
+        replacement: Boolean(sourceReplacement), baselineValid: Boolean(qualifiedBaseline),
+        viewerSeatedAtRegistration: sourceRegistration && qualifiedBaseline ? contributionMetadata.viewerSeatedAtRegistration : null,
+        handChanged: Boolean(previousSnapshot && incomingPatch.hI && incomingPatch.hI !== previousSnapshot.hI),
+        preflop: Boolean(Array.isArray(incomingPatch.gT) && incomingPatch.gT[0] === 1 && incomingPatch.gT[1] === 0),
+        rosterPresent: Array.isArray(incomingPatch.iHPI),
+        declaredPlayers: Array.isArray(currentSnapshot.iHPI) ? currentSnapshot.iHPI.length : null,
+        mappedIdentity: Boolean(mappedSource)
+      }, openingFacts));
+    }
+    if (sourceReplacement && qualifiedBaseline && !legacySourceNeedsSnapshot &&
+        !hudRuntimeStatusState.transportDisconnected && matchesHudStatusSocket(currentSocketFrameContext) &&
+        sameSourceReplacement(previousSnapshot, incomingPatch)) {
+      recordSourceFlight('decision', { hand: incomingPatch.hI, outcome: 'preserved', reason: 'identical-replacement' });
+      if (matchesHudStatusSocket(currentSocketFrameContext)) reconcileHudRuntimeStatus({ sourceTransportObserved: true });
+      return { events: [], unchanged: true };
+    }
+    if (legacySourceNeedsSnapshot && (sourceRegistration || sourceReplacement)) {
+      // A replacement after an ordered gap needs its own clock and state. The
+      // old snapshot and sparse deltas cannot supply missing baseline fields.
+      if (!qualifiedBaseline) {
+        recordSourceFlight('decision', { hand: currentSnapshot.hI, outcome: 'withheld', reason: 'replacement-baseline-incomplete' });
+        return {events:[],unchanged:true};
+      }
+      if (sourceRegistration) {
+        legacyReliabilityNotice = 'Replacement source baseline received. Waiting for a new complete deal.';
+        updateHealthPanel();
+      }
+    }
+    if (sourceRegistration || sourceReplacement) {
+      legacySourceNeedsSnapshot = false;
+      legacySourceHasOrderedBaseline = contributionMetadata.contributionPath === (sourceRegistration ? '$.gameState' : '$') &&
+        Number.isSafeInteger(incomingPatch.now) && incomingPatch.now >= 0;
+    }
+    if (qualifiedBaseline) observeHudSourceBaseline(incomingPatch, contributionMetadata.eventName);
+    if (sourceReplacement) {
       // The client replaces the entire frame here; missing fields cannot inherit
       // coverage from the previous frame. Await a later independently seen deal.
       var replacedOwner=handAccounting && PokerHandFinalization.activeHand(handAccounting);
       if(replacedOwner){replacedOwner.sourceCoverageFailure='SOURCE_FRAME_REPLACED';withholdIncompleteMappedHand(replacedOwner.handId);}
-      previousGcSnapshot=cloneJson(incomingPatch);
+      recordSourceFlight('decision', { hand: incomingPatch.hI, outcome: 'withheld', reason: 'source-frame-replaced' });
+      previousGcSnapshot=incomingPatch;
       legacySourceNeedsSnapshot=false;
       legacyRejectedSourceHand=incomingPatch.hI || 'SOURCE_FRAME_REPLACED';
       legacyReliabilityNotice='Hand statistics withheld: a replacement source snapshot cannot prove missing actions. Waiting for a new complete deal.';
@@ -12730,7 +13484,10 @@
     }
     // A real missing predecessor cannot be repaired by merging sparse tails.
     // Only a subsequent registration/replacement establishes another baseline.
-    if (legacySourceNeedsSnapshot) return {events:[],unchanged:true};
+    if (legacySourceNeedsSnapshot) {
+      recordSourceFlight('decision', { hand: currentSnapshot.hI, outcome: 'withheld', reason: 'awaiting-replacement-baseline' });
+      return {events:[],unchanged:true};
+    }
     var registrationOwner = sourceRegistration && handAccounting && PokerHandFinalization.activeHand(handAccounting);
     var registrationOwnerId = registrationOwner && PokerInterruptedHandRecovery.retainedFingerprint(registrationOwner).explicitHandId;
     if (sourceRegistration && (PokerInterruptedHandRecovery.pokerNowHandIdentity(currentSnapshot) || PokerInterruptedHandRecovery.pokerNowHandIdentity(previousSnapshot)) && (previousSnapshot && incomingPatch.hI !== previousSnapshot.hI || registrationOwnerId && incomingPatch.hI !== registrationOwnerId)) {
@@ -12740,22 +13497,24 @@
         registrationOwner.sourceCoverageFailure='REGISTRATION_REPLACED_HAND';
         withholdIncompleteMappedHand(registrationOwner.handId);
       }
+      recordSourceFlight('decision', { hand: incomingPatch.hI, outcome: 'withheld', reason: 'registration-replaced-owner' });
       previousGcSnapshot=currentSnapshot;
       legacyRejectedSourceHand=incomingPatch.hI || 'AWAITING_FRESH_DEAL';
       PokerPotOdds.resetLiveStateContinuity(potOddsLiveState,'registration replaced the source hand','legacy source fence',Date.now());
       return {events:[],unchanged:true};
     }
-    if (contributionMetadata && contributionMetadata.eventName==='gC' && !incomingPatch.r && (Object.prototype.hasOwnProperty.call(incomingPatch,'pre') || previousSnapshot && Object.prototype.hasOwnProperty.call(previousSnapshot,'pre') && Object.prototype.hasOwnProperty.call(previousSnapshot,'now')) && (!previousSnapshot || !Object.prototype.hasOwnProperty.call(previousSnapshot,'now') || incomingPatch.pre!==previousSnapshot.now)) {
+    if (orderedDelta && (!priorClock || incomingPatch.pre !== previousSnapshot.now ||
+        !Number.isSafeInteger(incomingPatch.now) || incomingPatch.now <= incomingPatch.pre)) {
       var gapOwner=handAccounting && PokerHandFinalization.activeHand(handAccounting);
       if(gapOwner){gapOwner.sourceCoverageFailure='SOURCE_PREDECESSOR_MISMATCH';withholdIncompleteMappedHand(gapOwner.handId);}
       legacySourceNeedsSnapshot=true;
+      recordSourceFlight('decision', { hand: currentSnapshot.hI, outcome: 'withheld', reason: 'source-predecessor-mismatch' });
+      reconcileHudRuntimeStatus({ sourceUnverified: true, reason: 'source-predecessor-mismatch' });
       legacyRejectedSourceHand=currentSnapshot.hI || 'SOURCE_PREDECESSOR_MISMATCH';
       legacyReliabilityNotice='Hand statistics withheld: the source update order could not be verified. Waiting for a replacement baseline.';
       PokerPotOdds.resetLiveStateContinuity(potOddsLiveState,legacyReliabilityNotice,'legacy coverage fence',Date.now());
       updateHealthPanel();return {events:[],unchanged:true};
     }
-    var mappedSource=PokerInterruptedHandRecovery.pokerNowHandIdentity(currentSnapshot);
-    var freshMappedDeal=mappedSource && incomingPatch.hI===mappedSource.handId && Array.isArray(incomingPatch.gT) && incomingPatch.gT[0]===1 && incomingPatch.gT[1]===0 && Array.isArray(incomingPatch.iHPI);
     if (sourceRegistration && mappedSource && registrationOwnerId !== mappedSource.handId) {
       // An active initial registration proves current state, not the actions
       // before observation. Replaying it cannot manufacture that missing start.
@@ -12763,13 +13522,19 @@
       persistHandSignatures();
       previousGcSnapshot=currentSnapshot;
       legacyRejectedSourceHand=mappedSource.handId;
-      legacyReliabilityNotice='Initial hand excluded: registration cannot prove earlier actions. Waiting for a new complete deal.';
+      initialExcludedHandId = mappedSource.handId;
+      recordSourceFlight('decision', { hand: mappedSource.handId, outcome: 'withheld', reason: 'initial-registration-hand' });
       updateHealthPanel();return {events:[],unchanged:true};
     }
-    if (mappedSource && (handAccounting && handAccounting.finalizedHandIds.has(mappedSource.handId) || socketHandSignatures.has(gameSessionKey+'|source-withheld:'+mappedSource.handId))) {
+    var finalizedSourceReplay = mappedSource && handAccounting && handAccounting.finalizedHandIds.has(mappedSource.handId);
+    if (mappedSource && (finalizedSourceReplay || socketHandSignatures.has(gameSessionKey+'|source-withheld:'+mappedSource.handId))) {
       previousGcSnapshot=currentSnapshot;
       legacyRejectedSourceHand=mappedSource.handId;
-      legacyReliabilityNotice='Previously recorded or untrusted hand replay ignored. Saved statistics were not changed.';
+      recordSourceFlight('decision', { hand: mappedSource.handId, outcome: finalizedSourceReplay ? 'duplicate' : 'withheld', reason: finalizedSourceReplay ? 'finalized-hand-replay' : 'previously-withheld-hand' });
+      throttledLog('source-hand-replay', '[HUD] Previously recorded or untrusted hand replay ignored. Saved statistics were not changed.', 5000);
+      if (!finalizedSourceReplay && initialExcludedHandId !== mappedSource.handId && !legacyReliabilityNotice) {
+        legacyReliabilityNotice = 'Hand statistics withheld: this hand was previously excluded for incomplete source coverage.';
+      }
       updateHealthPanel();return {events:[],unchanged:true};
     }
     if (previousSnapshot && contributionMetadata && contributionMetadata.eventName==='registered' && Array.isArray(incomingPatch.gT) && incomingPatch.gT[0]===0 && !(incomingPatch.iHPI || []).length) {
@@ -12781,14 +13546,58 @@
     }
     if (legacyRejectedSourceHand) {
       if (freshMappedDeal && mappedSource.handId!==legacyRejectedSourceHand) {
+        recordSourceFlight('decision', { hand: mappedSource.handId, outcome: 'candidate', reason: 'new-ordered-deal' });
         legacyRejectedSourceHand=null;
-        legacyReliabilityNotice='Earlier incomplete hands remain excluded; replay ignored. Source tracking has resumed at a new deal.';
+        legacyReliabilityNotice = '';
       }
       else {
         // Reconstruct the qualified source, including player/roster updates,
         // without staging actions or opportunities for the excluded hand.
+        if (sourceFlightRecorder && sourceFlightRecorder.active()) {
+          var recoveryChecks = [];
+          var explicitHand = typeof incomingPatch.hI === 'string' && incomingPatch.hI !== '' && incomingPatch.hI !== '<D>';
+          var explicitPreflop = Array.isArray(incomingPatch.gT) && incomingPatch.gT[0] === 1 && incomingPatch.gT[1] === 0;
+          if (!explicitHand) recoveryChecks.push('explicit-deal-id-unproven');
+          if (!explicitPreflop) recoveryChecks.push('explicit-preflop-unproven');
+          if (!Array.isArray(incomingPatch.iHPI)) recoveryChecks.push('explicit-dealt-roster-missing');
+          if (!mappedSource) recoveryChecks.push('merged-hand-identity-unqualified');
+          if (mappedSource && mappedSource.handId === legacyRejectedSourceHand) recoveryChecks.push('same-excluded-hand');
+          recordSourceFlight('decision', { hand: currentSnapshot.hI, outcome: 'withheld', reason: 'awaiting-distinct-mapped-deal',
+            recoveryChecks: recoveryChecks, recoveryCandidate: (explicitHand || explicitPreflop) && currentSnapshot.hI !== legacyRejectedSourceHand });
+        }
         previousGcSnapshot=currentSnapshot;
         return {events:[],unchanged:true};
+      }
+    }
+    // A distinct explicit deal ends the previous owner's claim even when
+    // the new blind/roster identity fails. Merge its tails without staging.
+    if (!mappedSource && orderedDelta && Number.isSafeInteger(currentSnapshot.gN) && previousSnapshot && typeof incomingPatch.hI === 'string' &&
+        incomingPatch.hI && incomingPatch.hI !== '<D>' && incomingPatch.hI !== previousSnapshot.hI &&
+        incomingPatch.gT?.[0] === 1 && incomingPatch.gT[1] === 0 && Array.isArray(incomingPatch.iHPI)) {
+      var priorOwner = handAccounting && PokerHandFinalization.activeHand(handAccounting);
+      if (priorOwner) {
+        priorOwner.sourceCoverageFailure = 'UNQUALIFIED_NEXT_DEAL';
+        withholdIncompleteMappedHand(priorOwner.handId);
+      }
+      legacyRejectedSourceHand = incomingPatch.hI;
+      socketHandSignatures.add(gameSessionKey+'|source-withheld:'+incomingPatch.hI);
+      persistHandSignatures();
+      recordSourceFlight('decision', { hand:incomingPatch.hI, outcome:'withheld', reason:'mapping-incomplete', identityFailures:identityFailures });
+      previousGcSnapshot = currentSnapshot;
+      legacyReliabilityNotice = 'Hand statistics withheld: the new deal could not be matched to its declared players and blinds.';
+      updateHealthPanel();
+      return {events:[],unchanged:true};
+    }
+    if (freshMappedDeal && previousSnapshot && incomingPatch.hI !== previousSnapshot.hI) {
+      var pendingOwner = handAccounting && PokerHandFinalization.activeHand(handAccounting);
+      var pending = pendingOwner && semanticLedgerState.activeHands[pendingOwner.handId];
+      if (pending?.postedOpening?.bounty > 0) {
+        var closed = PokerSemanticHandLedger.closesBountyInterval(pending, previousSnapshot, currentSnapshot, orderedSocket);
+        var lastObservation = pending.observations[pending.observations.length-1];
+        var finalResult = finalizeStatsHand(pendingOwner.handId,'next deal after configured bounty interval',lastObservation.timestamp,
+          {source:'websocket', authoritativeHandId:pendingOwner.handId, settlementSummary:previousSnapshot.gameResult,
+            showdownFinalizationReady:closed, bountyIntervalClosed:closed});
+        if (finalResult?.committed) PokerOwnedHandReloadContinuity.markFinalized(ownedHandReloadContinuityState,lastObservation.timestamp);
       }
     }
     var previousMergedHandId = previousSnapshot ? findHandIdentifier(previousSnapshot) : null;
@@ -12816,7 +13625,7 @@
     var previousAuthoritativeHandId = previousSnapshot && typeof previousSnapshot.hI === 'string' && previousSnapshot.hI !== '<D>' ? previousSnapshot.hI : null;
     if (currentSocketFrameContext) currentSocketFrameContext.authoritativeHandId = currentAuthoritativeHandId;
     var lifecycleTbRecord = PokerTbTrace.preferredTb(currentSnapshot);
-    traceFirstHandLifecycle('stateSnapshots', {
+    traceFirstHandLifecycle('stateSnapshots', () => ({
       eventName: contributionMetadata && contributionMetadata.eventName || null,
       frameId: contributionMetadata && contributionMetadata.frameId || null,
       initialBaseline: previousSnapshot === null,
@@ -12835,7 +13644,7 @@
       changedPaths: changedPaths.slice(0, 80).map(function (change) {
         return { path: change.path, change: change.change, previous: lifecycleTraceValue(change.previous), current: lifecycleTraceValue(change.current) };
       })
-    }, transitionRecord.timestamp);
+    }), transitionRecord.timestamp);
 
     console.log('[HUD] previous gc snapshot', previousSnapshot);
     console.log('[HUD] current gc snapshot', currentSnapshot);
@@ -12850,6 +13659,7 @@
       gameBreakSnapshotTrace.normalizedLifecycle.classification === 'paused' &&
       gameBreakSnapshotTrace.normalizedLifecycle.confidence === 'authoritative'
     );
+    var currentStatusSocket = observeHudStatusSocket(false);
     reconcileHudRuntimeStatus({
       timestamp: transitionRecord.timestamp,
       tableStatus: gameBreakSnapshotTrace.currentTableStatus,
@@ -12871,8 +13681,8 @@
       authoritativePauseEvidence: authoritativePausedSnapshot ? gameBreakSnapshotTrace.normalizedLifecycle : undefined,
       localLifecycleCommand: hostControlTraceState.activeLocalCommand,
       eligiblePlayerCount: gameBreakSnapshotTrace.activeInGamePlayerCount,
-      freshGameState: true,
-      transportDisconnected: false,
+      freshGameState: currentStatusSocket,
+      transportDisconnected: currentStatusSocket ? false : undefined,
       pauseStatusTrigger: {
         eventType: 'merged-game-state:' + String(transitionRecord.eventName || 'unknown'),
         snapshotFingerprint: stableHash(JSON.stringify({
@@ -12940,7 +13750,7 @@
       ? { detected: false, recovered: true, handId: ownedHandReloadContinuityState.persistedHandId || interruptedHandRecoveryState.persistedHandId, events: [] }
       : verifiedPauseBlocksHandProgression
       ? { detected: false, paused: true, reason: 'verified PokerNow Pause suppresses hand progression', events: [] }
-      : detectGcNewHand(previousSnapshot, currentSnapshot, changedPaths, transitionRecord, gameBreakSnapshotTrace);
+      : detectGcNewHand(previousSnapshot, currentSnapshot, changedPaths, transitionRecord, gameBreakSnapshotTrace, postedOpening);
     var liveBettingHandId = currentAuthoritativeHandId || currentMergedHandId || socketGameContext.handId || handTransition.handId || null;
     if (sessionProducerProtocolClient && handTransition.detected && handAccounting && handAccounting.activeHandId) {
       var originalOwned = PokerHandFinalization.activeHand(handAccounting);
@@ -13023,6 +13833,8 @@
         delete semanticObservationPatch.pGS;
       }
       PokerSemanticHandLedger.observe(semanticLedgerState, {
+        postedOpening: handTransition.detected && postedOpening,
+        orderedSocket: orderedSocket,
         handId: String(semanticLedgerOwnedHand.handId),
         authoritativeHandId: currentAuthoritativeHandId,
         previousHandId: currentAuthoritativeHandId && previousAuthoritativeHandId === currentAuthoritativeHandId ? String(semanticLedgerOwnedHand.handId) : null,
@@ -13039,6 +13851,8 @@
         semanticLedgerState,
         String(semanticLedgerOwnedHand.handId)
       );
+      if (semanticFinalizationReadiness.awaitingBountyClose && !semanticFinalizationReadiness.bountyFoldoutCandidate && (terminalSettlement || incomingPatch.gT?.[1] === 5))
+        recordSourceFlight('decision',{hand:semanticLedgerOwnedHand.handId, outcome:'provisional', reason:'awaiting-bounty-close'});
       if (semanticFinalizationReadiness.settlementObserved || semanticFinalizationReadiness.terminalPhaseKnown) {
         showdownDebug('finalization-readiness', {
           lifecycleHandId: String(semanticLedgerOwnedHand.handId),
@@ -13142,7 +13956,7 @@
       });
       console.log('[HUD RESUME SETTLEMENT]', settlementTrace);
     }
-    var readyFinalizeHandId = semanticLedgerOwnedHand && semanticFinalizationReadiness.ready && socketGameContext.handId
+    var readyFinalizeHandId = semanticLedgerOwnedHand && (semanticFinalizationReadiness.ready || semanticFinalizationReadiness.bountyFoldoutCandidate) && socketGameContext.handId
       ? String(socketGameContext.handId)
       : null;
     var finalizeReason = readyFinalizeHandId
@@ -13150,7 +13964,7 @@
         ? 'terminal settlement evidence completed in live game-state patch'
         : 'deferred settlement became terminal-ready after sparse game-state merge')
       : null;
-    if (readyFinalizeHandId) {
+    if (readyFinalizeHandId && !semanticFinalizationReadiness.bountyFoldoutCandidate) {
       showdownDebug('provisional-versus-committed', {
         lifecycleHandId: readyFinalizeHandId,
         authoritativeHandId: semanticFinalizationReadiness.authoritativeHandId || currentAuthoritativeHandId,
@@ -13168,7 +13982,9 @@
       unchanged: previousSnapshot !== null && changedPaths.length === 0,
       finalizeHandId: readyFinalizeHandId,
       finalizeReason: finalizeReason,
-      finalizationDeferredReason: terminalSettlement && !readyFinalizeHandId ? semanticFinalizationReadiness.reason : null,
+      bountyFoldoutOnly: semanticFinalizationReadiness.bountyFoldoutCandidate === true,
+      finalizationDeferredReason: (terminalSettlement || incomingPatch.gT?.[1] === 5) &&
+        (!readyFinalizeHandId || semanticFinalizationReadiness.bountyFoldoutCandidate) ? semanticFinalizationReadiness.reason : null,
       authoritativeHandId: currentAuthoritativeHandId || null,
       settlementSummary: readyFinalizeHandId ? firstObjectByKeyPattern(currentSnapshot, /^(?:gameResult|game_result|settlement|results?|winners?)$/i) : null,
       settlementTraceId: settlementTrace && settlementTrace.traceId || null,
@@ -13310,7 +14126,9 @@
 
   function deriveHandParticipants(snapshot, blindPlayerIds) {
     var players = findPlayersMap(snapshot) || {};
-    var allPlayerIds = Object.keys(players);
+    var allPlayerIds = Object.keys(players).filter(function (id) {
+      return players[id] && typeof players[id] === 'object' && !Array.isArray(players[id]);
+    });
     var actor = actorValue(snapshot);
     var statusByPlayer = {};
     var holeCardPlayerIds = [];
@@ -13739,13 +14557,47 @@
     return trace;
   }
 
-  function detectGcNewHand(previous, current, changedPaths, transitionRecord, gameBreakSnapshotTrace) {
+  function detectGcNewHand(previous, current, changedPaths, transitionRecord, gameBreakSnapshotTrace, postedOpening) {
     if (sessionPreAcceptanceSelected()) return Object.assign(refuseSessionAcceptance('BOUNDARY_EFFECT_PLAN_UNAVAILABLE'), { detected: false });
     var evaluationTimestamp = transitionRecord ? transitionRecord.timestamp : Date.now();
     var currentPlayers = findPlayersMap(current) || {};
-    var rosterIds = Object.keys(currentPlayers);
+    // Legacy merge retains <D> for action inference. A deleted entry is not a
+    // roster member and cannot require an identity mapping or receive a hand.
+    var rosterIds = Object.keys(currentPlayers).filter(function (id) {
+      return currentPlayers[id] && typeof currentPlayers[id] === 'object' && !Array.isArray(currentPlayers[id]);
+    });
+    // The validated source roster describes this hand, not every table record.
+    // Keep conflicting hand evidence in the identity fence; an unmapped active
+    // player must never be silently treated as a spectator.
+    var mappedDealIdentity = PokerInterruptedHandRecovery.pokerNowHandIdentity(current);
+    var mappedSourceShape = typeof current.hI === 'string' && current.hI !== '<D>' &&
+      Number.isSafeInteger(current.gN) && Array.isArray(current.gT) && current.gT[0] === 1;
+    var conflictingRosterEvidence = false;
+    var rosterOwner = handAccounting && PokerHandFinalization.activeHand(handAccounting);
+    if (mappedDealIdentity && current.gT[1] === 0 && (!rosterOwner || rosterOwner.handId !== mappedDealIdentity.handId)) {
+      rosterIds = rosterIds.filter(function (id) {
+        if (postedOpening?.inactiveOutsiders?.includes(id)) return false;
+        var wager = current.tB && current.tB[id], cards = current.pC && current.pC[id];
+        var status = current.pGS && current.pGS[id];
+        var outsideActivity = current.cPI === id || current.pITT === id ||
+          Array.isArray(current.cRPI) && current.cRPI.includes(id) ||
+          Number.isFinite(wager) && wager > 0 || wager === 'check' ||
+          PokerSemanticHandLedger.suppliedCardEvidence(cards);
+        if (!current.iHPI.includes(id) && !socketPlayerNames.has(id) &&
+            (outsideActivity || ['inGame','allIn','fold'].includes(status))) conflictingRosterEvidence = true;
+        return current.iHPI.includes(id) || outsideActivity || ['inGame','allIn','fold'].includes(status);
+      });
+    }
+    if (conflictingRosterEvidence) {
+      legacyRejectedSourceHand = mappedDealIdentity.handId;
+      socketHandSignatures.add(gameSessionKey+'|source-withheld:'+mappedDealIdentity.handId);persistHandSignatures();
+      legacyReliabilityNotice = 'Hand statistics withheld: unmapped activity outside the declared deal roster. Waiting for a new complete deal.';
+      recordSourceFlight('decision', {hand:mappedDealIdentity.handId,outcome:'withheld',reason:'source-roster-conflict'});
+      updateHealthPanel();return {detected:false,events:[]};
+    }
     var mappedRosterIds = rosterIds.filter(function (id) { return socketPlayerNames.has(String(id)); });
-    var identitiesComplete = rosterIds.length >= 2 && mappedRosterIds.length === rosterIds.length;
+    var identitiesComplete = rosterIds.length >= 2 && mappedRosterIds.length === rosterIds.length &&
+      (!mappedSourceShape || Boolean(mappedDealIdentity));
     var signals = [];
     function signal(name, weight, evidence, startAnchor) { signals.push({ name: name, weight: weight, evidence: evidence, startAnchor: Boolean(startAnchor) }); }
 
@@ -13783,8 +14635,15 @@
     if (previousDealer !== null && currentDealer !== null && String(previousDealer) !== String(currentDealer)) signal('dealer/button moved', 26, { previous: previousDealer, current: currentDealer }, true);
 
     var patchBlindDeductions = previous ? findStackDeductions(previous, current) : [];
-    patchBlindDeductions.forEach(function (deduction) { handTransitionDiagnostics.recentBlindDeductions.push(Object.assign({ timestamp: evaluationTimestamp }, deduction)); });
-    handTransitionDiagnostics.recentBlindDeductions = handTransitionDiagnostics.recentBlindDeductions.filter(function (item) { return evaluationTimestamp - item.timestamp <= 2500; });
+    var deductionHand = PokerInterruptedHandRecovery.pokerNowHandIdentity(current);
+    var deductionHandId = deductionHand ? deductionHand.handId : currentHandId;
+    patchBlindDeductions.forEach(function (deduction) {
+      handTransitionDiagnostics.recentBlindDeductions.push(Object.assign({ timestamp: evaluationTimestamp, handId: deductionHandId }, deduction));
+    });
+    handTransitionDiagnostics.recentBlindDeductions = handTransitionDiagnostics.recentBlindDeductions.filter(function (item) {
+      return evaluationTimestamp - item.timestamp <= 2500 &&
+        (deductionHandId === null || deductionHandId === undefined || item.handId === deductionHandId);
+    });
     var latestDeductionByPlayer = new Map();
     handTransitionDiagnostics.recentBlindDeductions.forEach(function (item) { latestDeductionByPlayer.set(String(item.playerId), item); });
     var recentBlindDeductions = Array.from(latestDeductionByPlayer.values());
@@ -13829,7 +14688,7 @@
     var startAnchors = signals.filter(function (item) { return item.startAnchor; });
     var supportingSignals = signals.filter(function (item) { return item.weight > 0; });
     var accepted = identitiesComplete && startAnchors.length > 0 && supportingSignals.length >= 2 && confidenceScore >= requiredConfidence;
-    if (handIdChanged || initialExplicitHand) accepted = identitiesComplete;
+    if (handIdChanged || initialExplicitHand || postedOpening) accepted = identitiesComplete;
     var rejectionReason = null;
     if (!identitiesComplete) rejectionReason = rosterIds.length < 2 ? 'no complete player roster' : 'insufficient identity mapping for roster';
     else if (!startAnchors.length) rejectionReason = 'no start-oriented hand-boundary signal';
@@ -13926,13 +14785,16 @@
     if (accepted && Array.isArray(current.gT) && current.gT[0]===0 && Array.isArray(current.iHPI) && current.iHPI.length===0) {
       accepted=false;rejectionReason='waiting state is not a hand boundary';
     }
+    if (accepted && mappedSourceShape && (!mappedDealIdentity || current.gT[1] !== 0)) {
+      accepted=false;rejectionReason='mapped hand requires a qualified preflop deal roster';
+    }
     if (accepted && [lifecycleBoundaryAcquisition.excludedHandId, lifecycleBoundaryAcquisition.excludedOwnedHandId].concat(lifecycleBoundaryAcquisition.excludedFinalizedHandIds || []).some(function(id) {
         return id && String(current.hI) === String(id);
     })) {
       accepted = false;
       rejectionReason = 'reset excluded the previously observed hand ID';
     }
-    if (accepted && evaluationTimestamp - handTransitionDiagnostics.lastAcceptedBoundaryAt < 3000 && !(resumeBoundaryOverride && resumeBoundaryOverride.activated)) { accepted = false; rejectionReason = 'boundary candidate occurred inside 3-second duplicate cooldown'; }
+    if (accepted && !postedOpening && evaluationTimestamp - handTransitionDiagnostics.lastAcceptedBoundaryAt < 3000 && !(resumeBoundaryOverride && resumeBoundaryOverride.activated)) { accepted = false; rejectionReason = 'boundary candidate occurred inside 3-second duplicate cooldown'; }
 
     var expectedSignals = ['explicit hand ID or counter change', 'board cards clearing', 'pot reset or creation', 'committed bets resetting', 'folded/status flags resetting', 'dealer/button movement', 'blinds deducted', 'settlement disappearing', 'hole cards appearing', 'action turn starting', 'phase/street transition'];
     var detectedNames = signals.map(function (item) { return item.name; });
@@ -14078,6 +14940,14 @@
     if (handTransitionDiagnostics.evaluations.length > 500) handTransitionDiagnostics.evaluations.shift();
 
     if (!accepted) {
+      if (current.hI && current.hI !== '<D>' && (!previous || current.hI !== previous.hI)) {
+        var boundaryReason = !identitiesComplete ? 'mapping-incomplete' :
+          /cooldown/.test(evaluation.rejectionReason || '') ? 'boundary-cooldown' :
+          /duplicate/.test(evaluation.rejectionReason || '') ? 'boundary-duplicate' : 'boundary-not-admitted';
+        recordSourceFlight('decision', { hand: current.hI, outcome: 'withheld', reason: boundaryReason,
+          confidence: confidenceScore, mappedPlayers: mappedRosterIds.length, sourcePlayers: rosterIds.length,
+          identityFailures: !identitiesComplete ? [rosterIds.length < 2 ? 'roster-size' : 'roster-name-map'] : [] });
+      }
       recordResumeBoundaryResult(null, false);
       logSocketHandRejected([evaluation.rejectionReason || 'multi-signal candidate rejected'], evaluation);
       return { detected: false, events: [] };
@@ -14111,6 +14981,11 @@
     var verifiedBlindPlayerIds = [smallBlindPlayerId, bigBlindPlayerId].filter(function (playerId) {
       return PokerWalkDetection.blindTypeForPlayer(playerId, smallBlindPlayerId, bigBlindPlayerId) !== null && rosterIds.includes(String(playerId));
     });
+    if (postedOpening) {
+      // A collected ante is a stack debit, but the two live blind amounts are
+      // still outstanding. Only those live posts belong in initial blind events.
+      blindByPlayer = new Map(verifiedBlindPlayerIds.map(function (id) { return [id, {amount:current.tB[id]}]; }));
+    }
     var participantDecisions = deriveHandParticipants(current, Array.from(new Set(Array.from(blindByPlayer.keys()).concat(verifiedBlindPlayerIds))));
     var activeHandIdBeforeResumeBoundary = handAccounting && handAccounting.activeHandId || null;
     beginStatsHand(handId, 'websocket hand boundary', evaluationTimestamp, true);
@@ -14149,6 +15024,7 @@
     });
     console.log('[HUD] websocket new hand detected', { gameId: pokerNowGameId, handId: handId, signature: signature, confidenceScore: confidenceScore, detectedSignals: signals, players: events.map(function (event) { return event.player; }) });
     recordResumeBoundaryResult(handId, activeHandIdBeforeResumeBoundary !== handId && handAccounting && handAccounting.activeHandId === handId);
+    recordSourceFlight('boundary', { hand: handId, outcome: 'recognized' });
     pipelineHealth.handBoundariesDetected += 1;
     updateHealthPanel();
     return { detected: true, events: events };
@@ -15852,6 +16728,30 @@
 
   function handleRuntimeMessage(message, sender, sendResponse) {
     if (!ownsRuntimeController()) return;
+    if (message && message.type === 'PNHUD_POPUP_STATUS') {
+      if (!sender || sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) {
+        if (sendResponse) sendResponse({ ok: false }); return false;
+      }
+      var now = Date.now(), status = hudRuntimeStatusState;
+      var fresh = status.freshLiveActivityObserved && Number.isFinite(status.lastFreshGameStateAt) &&
+        now >= status.lastFreshGameStateAt && now - status.lastFreshGameStateAt <= 30000 && !status.transportDisconnected;
+      var paused = status.gamePaused || status.authoritativePauseState === 'paused' ||
+        status.localLifecycleCommand === 'paused-local-command' || status.localLifecycleCommand === 'resume-pending-confirmation';
+      var launcher = document.getElementById(settingsLauncherId), launcherRect = launcher && launcher.getBoundingClientRect();
+      var launcherStyle = launcher && getComputedStyle(launcher);
+      var launcherUsable = Boolean(launcher && launcher.isConnected && !launcher.hidden && launcherRect.width > 0 && launcherRect.height > 0 && launcherRect.left >= 0 && launcherRect.top >= 0 && launcherRect.right <= innerWidth && launcherRect.bottom <= innerHeight && launcherStyle.display !== 'none' && launcherStyle.visibility !== 'hidden');
+      if (launcherUsable && document.elementFromPoint) { var hit = document.elementFromPoint(launcherRect.left + launcherRect.width / 2, launcherRect.top + launcherRect.height / 2); launcherUsable = hit === launcher || Boolean(hit && launcher.contains(hit)); }
+      var info = careerDataUiState.info;
+      var playerCount = info && info.ready === true && !careerDataUiState.loading && !careerDataUiState.summaryError &&
+        now >= careerDataUiState.fetchedAt && now - careerDataUiState.fetchedAt <= 10000 && Number.isSafeInteger(info.playerCount) ? info.playerCount : null;
+      if (sendResponse) sendResponse({ ok: true, sampledAt: now, buildId: PNHUD_BUILD_ID,
+        connection: fresh ? 'receiving' : status.transportDisconnected ? 'disconnected' : 'unverified',
+        tracking: paused ? 'paused' : fresh && status.activeHandPresent ? 'observing' : 'waiting',
+        sessionHands: playerDashboardRestoreReady && handAccounting && handAccounting.finalizedHandIds ? handAccounting.finalizedHandIds.size : null,
+        trackedPlayers: playerCount, settingsAvailable: launcherUsable,
+        displayMode: displayMode });
+      return false;
+    }
     if (message?.type === 'PNHUD_COMPATIBILITY_OPEN_DATA_SETTINGS' && globalThis.PokerNowRuntimeScope?.compatibilityPersonPolicy === 'manual-opaque-ledger-v1') {
       if(sender?.id!==chrome.runtime.id||sender.url!==chrome.runtime.getURL('personManagement.html')){sendResponse({ok:false});return false;}
       updateHudUiPreferences({selectedSettingsSection:'career-data'},'person-open-data',{render:false});setSettingsOpen(true,'person-open-data');renderSettingsPanel();sendResponse({ok:true});return false;
@@ -15883,6 +16783,8 @@
 
   function cleanupExtension(reason) {
     if (extensionCleanedUp) return;
+    if (tableWidgets) tableWidgets.dispose();
+    tableWidgets = null;
     // A superseded controller cannot complete its Restore confirmation, but
     // must not strand hands finalized while that confirmation was pending.
     // A disconnected world cannot flush held records. Retain their in-memory
@@ -15897,6 +16799,9 @@
     potOddsTableUiState.failClosed = true;
     potOddsTableUiState.heroSeated = false;
     extensionCleanedUp = true;
+    if (sourceDiagnosticLifecycle) try { sourceDiagnosticLifecycle.dispose(); } catch (_) {}
+    clearTimeout(hudStatusFreshnessTimer);
+    hudStatusFreshnessTimer = null;
     if (!cachedResumeSelection) document.removeEventListener('pnhud-controller-claimed', handleControllerClaimed);
     if (globalThis.__PNHUD_ACTIVE_CONTENT_INSTANCES__) delete globalThis.__PNHUD_ACTIVE_CONTENT_INSTANCES__[contentScriptInstanceId];
     if (logObserver) logObserver.disconnect();
@@ -15934,6 +16839,12 @@
     windowLayoutPriorViewport = null;
     if (nativePanelOcclusionFrame !== null) cancelAnimationFrame(nativePanelOcclusionFrame);
     nativePanelOcclusionFrame = null;
+    if (nativePanelResizeObserver) nativePanelResizeObserver.disconnect();
+    nativePanelResizeObserver = null;
+    observedNativePanelElements = [];
+    potOddsNativePanelSurfaces = [];
+    if (nativePanelScrollListener) window.removeEventListener('scroll', nativePanelScrollListener, true);
+    nativePanelScrollListener = null;
     cancelHeroPotOddsRender('extension cleanup');
     cancelHeroPotOddsVisibilityGuarantee('extension cleanup');
     seatInspectionTimers.forEach(clearTimeout);
@@ -16083,6 +16994,14 @@
         releaseStartupFramesAfterStorage();
         startPokerNowObserver();
         playerDashboardRestoreReady = true;
+        if (ownsRuntimeController() && globalThis.PokerTableWidgets) tableWidgets = PokerTableWidgets.create({
+          document: document, window: window, crypto: globalThis.crypto, state: saved[STORAGE_KEYS.tableWidgets],
+          save: function (value, callback) {
+            if (!ownsRuntimeController()) return callback(new Error('Table controller unavailable'));
+            var update = {}; update[STORAGE_KEYS.tableWidgets] = value; sessionWriterGateway.writeNonSession(update, callback);
+          },
+          onChange: refreshWidgetSettings
+        });
         refreshHud();
       } catch (error) {
         logInitializationError(error);
@@ -16094,6 +17013,9 @@
   function handleStorageChanged(changes, area) {
     if (!ownsRuntimeController()) return;
     if (area !== 'local') return;
+    if (changes[STORAGE_KEYS.tableWidgets] && tableWidgets) {
+      tableWidgets.apply(changes[STORAGE_KEYS.tableWidgets].newValue); refreshWidgetSettings();
+    }
     if (careerTrackingReady && careerStoreState) {
       Object.keys(changes).filter(function (key) { return key.indexOf(PokerCareerContributionStore.RECORD_PREFIX) === 0 && changes[key].newValue; }).forEach(function (key) {
         var externalResult = PokerCareerContributionStore.append(careerStoreState, changes[key].newValue);

@@ -19,7 +19,7 @@
   const select=$('person-import-session');select.replaceChildren(new Option('No current live Session',''));for(const t of tabs)select.append(new Option(t.title||'PokerNow Session '+t.id,String(t.id)));if(current?.openerTabId!==undefined)select.value=String(current.openerTabId);}
  function sessionMessage(type){return new Promise((resolve,reject)=>{waiters[type]={resolve,reject};port.postMessage({type});});}
  async function prepareSession(){if(!$('person-import-session').value)return;port=chrome.tabs.connect(Number($('person-import-session').value),{name:'PNHUD_BACKUP_V2_REPLACE'});port.onMessage.addListener(m=>{const p=waiters[m.type];if(!p)return;delete waiters[m.type];m.ok?p.resolve():p.reject(Error(m.error));});port.onDisconnect.addListener(()=>{for(const p of Object.values(waiters))p.reject(Error('Selected Session closed; publication outcome must be checked.'));waiters={};});await sessionMessage('prepare');}
- document.addEventListener('pnhud-person-consent',e=>{until=e.detail.expiresAt;status.textContent='Person + Career backup ready. Notes remain local.';discover().catch(e=>status.textContent=e.message);render();});
+ document.addEventListener('pnhud-person-consent',e=>{until=e.detail.expiresAt;status.textContent='Person + Career backup ready. Notes, live Session state, Settings and preferences are excluded.';discover().catch(e=>status.textContent=e.message);render();});
  document.addEventListener('pnhud-person-disabled',()=>{until=0;close();render();});
  document.addEventListener('click',async e=>{
   if(!e.isTrusted)return;const b=e.target.closest('button');if(!b||b.disabled||!['person-export','person-preview','person-publish','person-cancel'].includes(b.id))return;
@@ -29,7 +29,7 @@
   if(b.id==='person-export'){try{handle=await showSaveFilePicker({suggestedName:'PokerNow-Person-Career-'+Date.now()+'.pnhud3'});}catch(e){status.textContent='Export canceled; no backup written.';return;}}
   busy=true;publishing=b.id==='person-publish';render();
   try{
-   if(b.id==='person-export'){await drain();const result=await rpc('export',{handle});status.textContent='Complete. Person associations and Career exported ('+result.fileBytes+' bytes). Notes and Settings are not included.';}
+   if(b.id==='person-export'){await drain();const result=await rpc('export',{handle});status.textContent='Complete. Person associations and Career exported ('+result.fileBytes+' bytes). Notes, current live Session state, Settings and preferences are not included.';}
    if(b.id==='person-preview'){if(!$('person-import').files[0])throw Error('Choose a Person + Career file first.');await drain();preview=await rpc('preview',{file:$('person-import').files[0],mode:$('person-import-mode').value});$('person-backup-reviewed').checked=false;
     $('person-backup-preview').textContent=JSON.stringify({mode:preview.mode,counts:preview.counts,persons:preview.identity.persons,accounts:preview.identity.players,notes:'Destination notes preserved; not imported',validation:'Fresh validation required after restore'},null,2);status.textContent='Validated preview. No Career or membership changes applied.';}
    if(b.id==='person-publish'){

@@ -73,12 +73,14 @@
       wsd: decision(wsdOpportunity, wsdResult, source.wonMoneyAtShowdownCandidateReason || source.unsupportedReason || null)
     };
   }
-  function eventAliases(event) {
-    return uniqueStrings([event && event.handId, event && event.authoritativeHandId, event && event.lifecycleHandId]);
-  }
   function matchingEvents(events, aliases) {
     var wanted = new Set(aliases);
-    return (events || []).filter(function (event) { return eventAliases(event).some(function (id) { return wanted.has(id); }); });
+    return (events || []).filter(function (event) {
+      return event && (matches(event.handId) || matches(event.authoritativeHandId) || matches(event.lifecycleHandId));
+    });
+    function matches(value) {
+      return value !== null && value !== undefined && wanted.has(String(value));
+    }
   }
   function eventName(events, playerId, fallback) {
     var match = (events || []).slice().reverse().find(function (event) { return event && String(event.playerId || '') === String(playerId) && event.player; });

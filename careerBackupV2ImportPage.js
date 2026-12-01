@@ -92,7 +92,7 @@
             finish(); return;
           }
           el.status.textContent = 'Career replaced. Resetting current Session…';
-          try { if (port) await sessionMessage('committed'); el.status.textContent = 'Complete. Career replaced.' + (port ? ' Current Session reset to 0.' : ' No current live Session was open.'); }
+          try { if (port) await sessionMessage('committed'); el.status.textContent = 'Complete. Career replaced.' + (port ? ' Current Session reset to 0.' : ' No live Session was selected for reset.'); }
           catch (e) { el.status.textContent = 'Career was replaced and remains committed, but Session reset persistence failed: ' + e.message + ' Use Reset Session before relying on Session after reload.'; }
           chrome.runtime.sendMessage({ type: 'PNHUD_CAREER_INDEXED_REQUEST', method: 'driveCareerSessionProjections' }, function () { void chrome.runtime.lastError; });
           finish();

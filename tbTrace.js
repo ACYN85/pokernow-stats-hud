@@ -70,6 +70,12 @@
     return { rawValues: {}, rawInitialized: false, normalizedValues: {}, normalizedInitialized: false, rawTransitions: 0, normalizedTransitions: 0, voluntaryGates: 0, records: [] };
   }
 
+  function retainRecord(state, record) {
+    state.records.push(record);
+    if (state.records.length > 1000) state.records.shift();
+    return record;
+  }
+
   function traceRaw(state, eventName, payload, metadata) {
     var maps = findTbMaps(payload);
     var selected = preferredTb(payload);
@@ -80,8 +86,7 @@
       state.rawTransitions += transitions.length;
     }
     var record = { stage: 'raw', eventName: eventName, metadata: metadata || null, tBExists: Boolean(selected), exactRawPath: selected && selected.path, rawMaps: maps, rawPerPlayer: selected && selected.value, transitions: transitions };
-    state.records.push(record);
-    return record;
+    return retainRecord(state, record);
   }
 
   function traceMerge(state, previousSnapshot, patch, mergedSnapshot, metadata) {
@@ -89,8 +94,7 @@
     var patchTb = preferredTb(patch);
     var merged = preferredTb(mergedSnapshot);
     var record = { stage: 'merged', metadata: metadata || null, beforeMerge: before && before.value, beforePath: before && before.path, patchTb: patchTb && patchTb.value, patchPath: patchTb && patchTb.path, mergedTb: merged && merged.value, mergedPath: merged && merged.path, patchMissingTbPreserved: !patchTb && Boolean(before) && JSON.stringify(before.value) === JSON.stringify(merged && merged.value) };
-    state.records.push(record);
-    return record;
+    return retainRecord(state, record);
   }
 
   function traceNormalized(state, normalized, metadata) {
@@ -104,17 +108,14 @@
       state.normalizedTransitions += transitions.length;
     }
     var record = { stage: 'normalized', metadata: metadata || null, previousNormalizedTb: previous, normalizedTb: clone(current), transitions: transitions };
-    state.records.push(record);
-    return record;
+    return retainRecord(state, record);
   }
 
   function recordGates(state, gates, metadata) {
     var voluntary = (gates || []).filter(function (gate) { return gate.voluntaryTransition; });
     state.voluntaryGates += voluntary.length;
     var record = { stage: 'candidate-gate', metadata: metadata || null, gates: clone(gates || []), voluntaryTransitionsGated: voluntary.length };
-    state.records.push(record);
-    if (state.records.length > 1000) state.records.splice(0, state.records.length - 1000);
-    return record;
+    return retainRecord(state, record);
   }
 
   function decodeSocketIoEventFrame(rawFrame) {

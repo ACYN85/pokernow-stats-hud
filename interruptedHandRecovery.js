@@ -14,13 +14,29 @@
 
   // A mapped PokerNow hand fact, not source/account authorization. hI alone is
   // insufficient: require the observed Hold'em frame, counter, roster and blinds.
-  function pokerNowHandIdentity(s) {
+  function pokerNowHandIdentity(s, failures) {
     function id(v) { return typeof v === 'string' && v.length > 0 && v.length <= 500 && v !== '<D>' && !/[\u0000-\u001f\u007f]/.test(v); }
-    if (!s || !id(s.hI) || !Number.isSafeInteger(s.gN) || s.gN < 1 || !Array.isArray(s.gT) || s.gT.length !== 2 || s.gT[0] !== 1 || ![0,1,2,3,5].includes(s.gT[1])) return null;
-    var roster = s.iHPI;
-    if (!Array.isArray(roster) || roster.length < 2 || !roster.every(id) || new Set(roster).size !== roster.length || !id(s.sBPI) || !id(s.bBPI) || s.sBPI === s.bBPI || !roster.includes(s.sBPI) || !roster.includes(s.bBPI) || !s.players || typeof s.players !== 'object' || roster.some(function (p) { return !s.players[p] || typeof s.players[p] !== 'object'; })) return null;
-    if (['handId','hand_id','handUuid','currentHandId'].some(function (k) { return s[k] !== undefined && s[k] !== s.hI; })) return null;
-    return { handId:s.hI, gameNumber:s.gN, dealer: id(s.dealerID) && roster.includes(s.dealerID) ? s.dealerID : null };
+    if (!s) return null;
+    var valid = true;
+    function check(code, passed) {
+      if (!passed) { valid = false; if (failures) failures.push(code); }
+    }
+    check('hand-id', id(s.hI));
+    check('game-number', Number.isSafeInteger(s.gN) && s.gN >= 1);
+    check('game-phase', Array.isArray(s.gT) && s.gT.length === 2 && s.gT[0] === 1 && [0,1,2,3,5].includes(s.gT[1]));
+    if (!valid && !failures) return null;
+    var roster = Array.isArray(s.iHPI) ? s.iHPI : [];
+    check('roster-size', roster.length >= 2);
+    check('roster-ids', roster.every(id));
+    check('roster-unique', new Set(roster).size === roster.length);
+    check('small-blind-id', id(s.sBPI) && roster.includes(s.sBPI));
+    check('big-blind-id', id(s.bBPI) && roster.includes(s.bBPI));
+    check('distinct-blinds', s.sBPI !== s.bBPI);
+    check('roster-records', s.players && typeof s.players === 'object' && roster.every(function (p) {
+      return Object.prototype.hasOwnProperty.call(s.players,p) && s.players[p] && typeof s.players[p] === 'object' && !Array.isArray(s.players[p]);
+    }));
+    check('hand-alias', !['handId','hand_id','handUuid','currentHandId'].some(function (k) { return s[k] !== undefined && s[k] !== s.hI; }));
+    return valid ? { handId:s.hI, gameNumber:s.gN, dealer: id(s.dealerID) && roster.includes(s.dealerID) ? s.dealerID : null } : null;
   }
 
   function retainedFingerprint(hand) {

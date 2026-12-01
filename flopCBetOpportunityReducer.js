@@ -240,10 +240,14 @@
 
   function knownAllInBeforeFlop(record, playerId) {
     var player = playersById(record)[String(playerId)];
-    if (player && player.allIn === true) return true;
-    return actionsForStreet(record, 'preflop').some(function (action) {
+    if (actionsForStreet(record, 'preflop').some(function (action) {
       return String(action.playerId) === String(playerId) && action.isAllIn === true;
-    });
+    })) return true;
+    // The player summary spans the entire hand. A witnessed flop decision
+    // proves this player still had a decision when the flop began.
+    return Boolean(player && player.allIn === true && !actionsForStreet(record, 'flop').some(function (action) {
+      return String(action.playerId) === String(playerId);
+    }));
   }
 
   function flopOrderingSupported(flop, flopActions) {
@@ -357,7 +361,10 @@
     if (knownAllInBeforeFlop(record, aggressor.playerId)) {
       return markNoOpportunities(contribution, 'final_preflop_aggressor_already_all_in');
     }
-    if (record.automaticRunout && record.automaticRunout.detected === true) {
+    if (opponents.every(function (id) { return knownAllInBeforeFlop(record, id); })) {
+      return markNoOpportunities(contribution, 'all_flop_opponents_already_all_in');
+    }
+    if (record.automaticRunout && record.automaticRunout.detected === true && !actionsForStreet(record, 'flop').length) {
       return markNoOpportunities(contribution, 'automatic_runout_has_no_flop_betting_opportunity');
     }
 

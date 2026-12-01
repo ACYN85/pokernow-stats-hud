@@ -260,6 +260,7 @@
     player.wentToShowdown = value;
     player.showdownReached = value;
     player.wtsdCount = value === 1 ? 1 : 0;
+    player.wtsdOpportunityCount = player.sawFlopForWTSD === 1 && value !== null ? 1 : 0;
     player.showdownOpportunityCount = value === 1 ? 1 : 0;
     player.wtsdSupported = player.sawFlopForWTSD !== null && value !== null;
     player.supported = player.wtsdSupported;
@@ -309,7 +310,8 @@
     }
 
     var explicitParticipants = Object.keys(playerMap).filter(function (playerId) {
-      return playerMap[playerId].reachedShowdown === true || visibleParticipants.has(playerId);
+      return entrants.has(playerId) && !folds[playerId] &&
+        (playerMap[playerId].reachedShowdown === true || visibleParticipants.has(playerId));
     });
     var explicitSet = new Set(explicitParticipants);
     var supportedContest = showdown.detected === true && explicitParticipants.length >= 2;
@@ -502,6 +504,15 @@
     });
     if (!reachedIds.length) return;
     var settlement = record.settlement || {};
+    if (settlement.contestedAwardsUncertain === true) {
+      reachedIds.forEach(function (playerId) {
+        var player = contribution.players[playerId];
+        markPlayerUnsupported(player, 'ordinary_award_may_include_uncalled_return', true);
+        player.wonMoneyAtShowdownCandidateReason = 'ordinary_award_may_include_uncalled_return';
+      });
+      addAmbiguity(contribution, AMBIGUITY_CODES.SETTLEMENT_AWARD_UNSUPPORTED, 'Observed stack-capped action left an uncalled excess that the gross awards did not separate.', null);
+      return;
+    }
     if (settlement.status !== 'known') {
       reachedIds.forEach(function (playerId) {
         markPlayerUnsupported(contribution.players[playerId], 'settlement_unresolved', true);

@@ -28,7 +28,7 @@
       var expected=Model.linkInternal(s.identity,p.rawIds,p.personId,p.identityRevision).persons.find(function(v){return v.personId===p.personId;});
       if(!expected||!sameIds(expected.members,p.proposedMembers))throw error('PERSON_INVALID_PREVIEW');
     }catch(_){add('PREVIEW_MISMATCH','This review no longer matches the selected account, Person or saved membership. Refresh and review again.');}
-    if(p.requiresExplicitNameResolution!==false)add('NAME_RESOLUTION_REQUIRED','Member labels conflict or the name check is incomplete. Save an explicit Person name above, then review the link again.');
+    if(p.requiresExplicitNameResolution!==false)add('NAME_RESOLUTION_REQUIRED','Member labels conflict or the name check is incomplete. Save a linked accounts name above, then review the link again.');
     if(p.status==='CONFLICTING')add('OVERLAPPING_HANDS','These accounts both participated in the same retained hand. They cannot be linked under the current safety rules. Keep their individual histories or choose different accounts; do not delete hands to bypass this check.');
     else if(p.status!=='SAFE'){
       var codes=(Array.isArray(p.unresolved)?p.unresolved:[]).slice(0,32).map(function(v){return v&&typeof v.code==='string'?v.code:'UNKNOWN_HISTORY_ISSUE';});
@@ -47,7 +47,7 @@
     owners=owners||{};var identity=owners.identity||{},links=owners.links||{},career=CareerUi.createAdapter(owners.groupedCareer);
     var capabilities={localLedger:owners.localLedger===true,read:typeof identity.read==='function',name:typeof identity.setAssignedName==='function',
       link:typeof links.previewPublishedLink==='function'&&typeof links.confirmPublishedLink==='function',unlink:typeof links.unlink==='function'||typeof links.confirmUnlink==='function',unlinkReview:typeof links.previewUnlink==='function'&&typeof links.confirmUnlink==='function',career:career.enabled,history:career.historyEnabled,recent:career.recentEnabled};
-    function call(owner,method,args){if(typeof owner[method]!=='function')return Promise.reject(error('PERSON_SERVICE_UNAVAILABLE','Person service unavailable.'));return Promise.resolve().then(function(){return owner[method].apply(owner,args);});}
+    function call(owner,method,args){if(typeof owner[method]!=='function')return Promise.reject(error('PERSON_SERVICE_UNAVAILABLE','Account linking service unavailable.'));return Promise.resolve().then(function(){return owner[method].apply(owner,args);});}
     return Object.freeze({capabilities:Object.freeze(capabilities),career:career,close:function(){if(typeof owners.close==='function')owners.close();},
       read:function(){return call(identity,'read',[]).then(Model.validate);},
       catalog:async function(state){
@@ -65,32 +65,32 @@
     });
   }
   function message(e){
-    var messages={IDENTITY_MEMBERSHIP_CONFLICT:'This ID belongs to another Person. Unlink it there first.',
+    var messages={IDENTITY_MEMBERSHIP_CONFLICT:'This PokerNow player ID is linked to another group. Unlink it there first.',
       IDENTITY_REVISION_CONFLICT:'Identity changed in another tab. Refresh and review the change again.',
       IDENTITY_STALE_PREVIEW:'The review expired or Career data changed. Refresh and review again.',
-      IDENTITY_NAME_CONFLICT:'Member labels conflict. Give this Person an explicit name before linking.',
-      IDENTITY_CONFLICTING:'Published Career evidence conflicts. Linking is unavailable.',
-      IDENTITY_UNRESOLVED:'Published Career evidence is unresolved. Linking is unavailable.',
+      IDENTITY_NAME_CONFLICT:'Account labels conflict. Set a linked accounts name before linking.',
+      IDENTITY_CONFLICTING:'Saved Career history conflicts. Linking is unavailable.',
+      IDENTITY_UNRESOLVED:'Saved Career history could not be fully checked. Linking is unavailable.',
       IDENTITY_AMBIGUOUS_ID:'The original ID type is uncertain. Linking is unavailable.',
       IDENTITY_INVALID_ID:'Enter an exact PokerNow ID and select its original type.',
       IDENTITY_INVALID_NAME:'Use a display name of at most 200 characters, without control characters.',
-      PERSON_TRANSPORT_UNKNOWN:'Result UNKNOWN. Refresh identity to read the native outcome before another change.',
+      PERSON_TRANSPORT_UNKNOWN:'Result UNKNOWN: the save could not be confirmed. Refresh saved accounts and read the result before another change.',
       PERSON_CONSENT_REQUIRED:'Consent ended or expired. Accept consent again and request a new review.',
       PERSON_NATIVE_ERROR:'The save transaction could not be completed or verified. Refresh and read saved accounts before retrying.',
       IDENTITY_TRANSACTION_FAILED:'The save transaction failed. Refresh and read saved accounts before retrying.',
       20:'The save transaction was aborted. Refresh and read saved accounts before retrying.',
       PERSON_INVALID_PREVIEW:'The link review is incomplete or does not match these IDs.',
-      PERSON_ALREADY_MEMBER:'This ID is already linked to this Person.',PERSON_SERVICE_UNAVAILABLE:'Person service unavailable.'};
+      PERSON_ALREADY_MEMBER:'This PokerNow player ID is already in these linked accounts.',PERSON_SERVICE_UNAVAILABLE:'Account linking service unavailable.'};
     return (messages[e&&e.code]||'The result could not be verified. Refresh before another change.')+(e&&e.code==='PERSON_NATIVE_ERROR'&&typeof e.message==='string'?' Details: '+e.message.slice(0,400):'');
   }
   function eligibilityMessage(e){
-    var messages={PUBLISHED_OVERLAP:'Linked IDs overlap in retained published Career history.',
-      ASSIGNED_NAME_CONFLICT:'Member labels conflict; assign an explicit Person name.',
-      EXPIRED_CERTIFICATE:'Published Career validation expired.',MEMBERSHIP_CHANGED:'Membership changed and needs new validation.',
-      STALE_CAREER_AUTHORITY:'Career history changed since validation.',REVALIDATION_REQUIRED:'Published Career validation must be repeated.',
-      MISSING_CERTIFICATE:'No current grouping validation is available.',UNVALIDATED_MEMBERSHIP:'No current validated members.',
+    var messages={PUBLISHED_OVERLAP:'Linked accounts participated in the same saved hand.',
+      ASSIGNED_NAME_CONFLICT:'Account labels conflict; set a linked accounts name.',
+      EXPIRED_CERTIFICATE:'The saved Career check expired.',MEMBERSHIP_CHANGED:'Linked accounts changed and need a new check.',
+      STALE_CAREER_AUTHORITY:'Career history changed since validation.',REVALIDATION_REQUIRED:'The saved Career check must be repeated.',
+      MISSING_CERTIFICATE:'Review the linked accounts again before loading Combined Career.',UNVALIDATED_MEMBERSHIP:'No linked accounts have a current safety check.',
       SERVICE_UNAVAILABLE:'Eligibility service unavailable.',STALE_OR_INVALID_RESPONSE:'Eligibility response is stale or unavailable.'};
-    return messages[e&&e.reason]||'No current grouping validation is available.';
+    return messages[e&&e.reason]||'Review the linked accounts again before loading Combined Career.';
   }
   function createController(options){
     var adapter=options.adapter,changed=options.changed||function(){},now=options.now||Date.now,generation=0,careerGeneration=0,expiryTimer=null,reviewTimer=null;
@@ -256,37 +256,37 @@
       state:function(){return copy(s);},render:function(){var at=now(),list=confirmationIssues(s,at,options.authorization&&options.authorization());return render(s,adapter.capabilities,list.length===0,at,list);}});
   }
   function render(s,caps,confirmable,at,issues){
-    var label=caps.localLedger?function(id){var row=(s.catalog&&s.catalog.rows||[]).find(function(r){return r.playerId===id&&typeof r.playerId===typeof id;});return (row&&(row.name||row.historicalName)||'Saved account')+' · Saved ID '+String(id);}:function(id){return (typeof id==='number'?'Number ID ':'String ID ')+String(id);};
+    var label=caps.localLedger?function(id){var row=(s.catalog&&s.catalog.rows||[]).find(function(r){return r.playerId===id&&typeof r.playerId===typeof id;});var raw=(s.identity&&s.identity.players||[]).find(function(r){return Model.rawKey(r.playerId)===Model.rawKey(id);});return (raw&&raw.assignedName?'Assigned name: '+raw.assignedName+' · ':'')+(row&&row.historicalName?'PokerNow nickname (saved): '+row.historicalName+' · ':'')+'PokerNow player ID: '+String(id);}:function(id){return (typeof id==='number'?'Number ID ':'String ID ')+String(id);};
     if(!s.open)return '';
     var off=s.busy||s.needsRefresh||!s.identity,disabled=off?' disabled':'',p=s.identity&&s.identity.persons.find(function(v){return v.personId===s.personId;}),e=s.eligibility;
     function button(action,text,value,unavailable,accessibleName,description){return '<button type="button" data-person-action="'+action+'"'+(value===undefined?'':' data-person-value="'+esc(value)+'"')+(accessibleName?' aria-label="'+esc(accessibleName)+'"':'')+(description?' aria-describedby="'+esc(description)+'"':'')+(off||unavailable?' disabled':'')+'>'+text+'</button>';}
-    var body=(s.status==='Accounts linked successfully'?'<p class="pnhud-person-success" role="status" tabindex="-1">Accounts linked successfully</p>':'')+'<p class="pnhud-dashboard-help">'+esc(s.unavailableReason?'PokerNow navigation ID '+s.rawId:label(s.rawId))+'</p>';
+    var body=(s.status==='Accounts linked successfully'?'<p class="pnhud-person-success" role="status" tabindex="-1">Accounts linked successfully</p>':'')+'<p class="pnhud-dashboard-help"><strong>Selected account:</strong> '+esc(s.unavailableReason?'PokerNow navigation ID '+s.rawId:label(s.rawId))+'</p>';
     if(s.identity&&!p){
-      body+='<p>This ID is not linked to a Person.</p>'+button('create',caps.localLedger?'Create Person…':'Review creating a Person',undefined,!caps.link);
+      body+='<p>This account has no linked accounts. An assigned name alone never links accounts.</p>'+button('create',caps.localLedger?'Create linked accounts group…':'Review creating a Person',undefined,!caps.link);
     }
     var current=s.identity&&s.identity.players.find(function(v){return Model.rawKey(v.playerId)===Model.rawKey(s.rawId);});
     if(s.identity&&(!current||!current.personId)&&s.identity.persons.length){
-      body+='<label>Existing Person <select data-person-field="person"'+disabled+'><option value="">Choose a Person…</option>'+s.identity.persons.map(function(v){return '<option value="'+esc(v.personId)+'"'+(v.personId===s.personId?' selected':'')+'>'+esc((v.assignedName||'Unnamed Person')+' · '+v.personId)+'</option>';}).join('')+'</select></label>';
+      body+='<label>Existing linked accounts group <select data-person-field="person"'+disabled+'><option value="">Choose linked accounts…</option>'+s.identity.persons.map(function(v){return '<option value="'+esc(v.personId)+'"'+(v.personId===s.personId?' selected':'')+'>'+esc((v.assignedName||'Unnamed group')+' · '+v.personId)+'</option>';}).join('')+'</select></label>';
     }
     if(p){
-      body+=(caps.localLedger?'<h3>Linked accounts</h3><p>Unlinking keeps every original account, note and hand.</p>':'<p>Person <code>'+esc(p.personId)+'</code></p>')+'<label>Person display name <input type="text" data-person-field="name" maxlength="200" value="'+esc(s.name)+'"'+(off||!caps.name?' disabled':'')+'></label>'+button('name','Save Person name',undefined,!caps.name);
-      body+='<ul>'+p.members.map(function(id){return '<li>'+esc(label(id))+' '+button('unlink','Unlink',JSON.stringify(id),!caps.unlink,'Review unlink '+label(id))+'</li>';}).join('')+'</ul>'+(p.members.length?'':'<p>No IDs assigned. This Person and its name are retained.</p>');
+      body+=(caps.localLedger?'<h3>Linked accounts</h3><p>Combined Career includes the eligible accounts listed below. Unlink removes an account from the combined view while keeping its individual statistics, notes and hands.</p>':'<p>Person <code>'+esc(p.personId)+'</code></p>')+'<label>Linked accounts name <input type="text" data-person-field="name" maxlength="200" value="'+esc(s.name)+'"'+(off||!caps.name?' disabled':'')+'></label>'+button('name','Save group name',undefined,!caps.name)+'<p class="pnhud-dashboard-help">This group name does not change individual assigned names or PokerNow nicknames.</p>';
+      body+='<ul class="pnhud-person-members">'+p.members.map(function(id){return '<li>'+esc(label(id))+' '+button('unlink','Unlink',JSON.stringify(id),!caps.unlink,'Review unlink '+label(id))+'</li>';}).join('')+'</ul>'+(p.members.length?'':'<p>No accounts are linked. This group and its name are kept.</p>');
       var matches=(s.catalog&&s.catalog.rows||[]).filter(function(row){return [row.name,row.historicalName,String(row.storedId),row.selectable?label(row.playerId):'type unverified',row.personId||''].join(' ').toLowerCase().indexOf(s.search.toLowerCase())>=0;});
-      body+='<div class="pnhud-person-picker"><label>Search known players <input type="search" data-person-field="search" maxlength="500" value="'+esc(s.search)+'"'+disabled+'></label>';
-      body+='<label>'+(caps.localLedger?'Account to add (ledger key)':'PokerNow ID to add')+' <select data-person-field="candidate"'+(off||!caps.link?' disabled':'')+'><option value="">Choose an exact ID…</option>'+matches.slice(0,50).map(function(row,index){
+      body+='<div class="pnhud-person-picker"><h3>Add another account</h3><label>Search known players <input type="search" data-person-field="search" maxlength="500" value="'+esc(s.search)+'"'+disabled+'></label>';
+      body+='<label>'+(caps.localLedger?'PokerNow account to link':'PokerNow ID to add')+' <select data-person-field="candidate"'+(off||!caps.link?' disabled':'')+'><option value="">Choose an exact ID…</option>'+matches.slice(0,50).map(function(row,index){
         var value=row.selectable?JSON.stringify(row.playerId):'unverified-'+index;
-        var membership=row.personId===s.personId?' · Current Person member':row.personId?' · Linked to '+row.personId:' · Unlinked';
-        var text=(row.name||(!row.historicalName?'Unnamed player':'Historical label: '+row.historicalName))+(row.name&&row.historicalName?' · Historical label: '+row.historicalName:'')+' · '+(row.selectable?label(row.playerId)+(caps.localLedger?' · Local ledger association':' · Saved typed metadata')+membership:'Stored '+typeof row.storedId+' key '+String(row.storedId)+' · '+row.reason);
+        var membership=row.personId===s.personId?' · Already in this group':row.personId?' · Linked to '+row.personId:' · Unlinked';
+        var text=caps.localLedger?(row.selectable?label(row.playerId)+membership:'PokerNow player ID (saved): '+String(row.storedId)+' · '+row.reason):(row.name||(!row.historicalName?'Unnamed player':'Historical label: '+row.historicalName))+(row.name&&row.historicalName?' · Historical label: '+row.historicalName:'')+' · '+(row.selectable?label(row.playerId)+(caps.localLedger?' · Manual local link':' · Saved typed metadata')+membership:'Stored '+typeof row.storedId+' key '+String(row.storedId)+' · '+row.reason);
         return '<option value="'+esc(value)+'"'+(value===s.candidate?' selected':'')+(!row.selectable||row.personId?' disabled':'')+'>'+esc(text)+'</option>';
       }).join('')+(caps.localLedger?'':'<option value="manual"'+(s.candidate==='manual'?' selected':'')+'>Enter another exact ID…</option>')+'</select></label>';
-      body+='<p role="status">'+(s.catalogLoading?'Loading known players…':!matches.length?'No matching known players. Use exact typed entry if you know the original ID.':matches.length>50?'Showing 50 of '+matches.length+' matches. Refine your search.':matches.length+' matching known players.')+'</p><p class="pnhud-dashboard-help">'+esc(s.catalog&&s.catalog.warning||'Typed discovery pending.')+'</p></div>';
+      body+='<p role="status">'+(s.catalogLoading?'Loading known players…':!matches.length?'No matching known players. Try an assigned name, saved nickname or PokerNow player ID.':matches.length>50?'Showing 50 of '+matches.length+' matches. Refine your search.':matches.length+' matching known players.')+'</p><p class="pnhud-dashboard-help">'+esc(s.catalog&&s.catalog.warning||'Typed discovery pending.')+'</p></div>';
       if(s.candidate==='manual')body+='<label>Original ID type <select data-person-field="idType"'+disabled+'><option value="string"'+(s.idType==='string'?' selected':'')+'>String</option><option value="number"'+(s.idType==='number'?' selected':'')+'>Number</option></select></label><label>Exact PokerNow ID <input type="text" maxlength="500" data-person-field="idText" value="'+esc(s.idText)+'"'+disabled+'></label>';
       var hasUnlinked=(s.catalog&&s.catalog.rows||[]).some(function(row){return row.selectable&&!row.personId;});
-      if(caps.localLedger&&!s.catalogLoading&&!hasUnlinked)body+='<p class="pnhud-dashboard-help">No unlinked eligible account is available. Accounts already in a Person are disabled in the picker; unlink there before moving an account.</p>';
-      body+=button('review',caps.localLedger?'Link account…':'Review link',undefined,!caps.link||caps.localLedger&&!hasUnlinked)+button('revalidate','Review current membership validation',undefined,!caps.link||!p.members.length);
+      if(caps.localLedger&&!s.catalogLoading&&!hasUnlinked)body+='<p class="pnhud-dashboard-help">No unlinked eligible account is available. Accounts already in a group are disabled in the picker; unlink there before moving an account.</p>';
+      body+=button('review',caps.localLedger?'Link account…':'Review link',undefined,!caps.link||caps.localLedger&&!hasUnlinked)+button('revalidate','Review linked accounts again',undefined,!caps.link||!p.members.length);
       var suspended=!e||e.eligible!==true||e.expiresAt<=at;
-      body+='<p role="note">'+(suspended?'Grouped Career eligibility suspended or unavailable.':(caps.localLedger?(s.review?'Current saved membership is validated. The proposed link is checked separately below.':'Current saved membership is validated for retained Career; this does not verify ownership.'):'Retained published Career eligibility reported; this does not verify ownership.'))+(suspended?' '+esc(eligibilityMessage(e)):'')+'</p>';
-      body+='<section class="pnhud-person-career" aria-label="Combined Person Career"><h4>'+({'historical-session':'Person historical Session contributions',recent:'Recent retained Sessions',trends:'Historical Session Trends'}[s.statisticsScope]||'Combined Person Career')+'</h4><p class="pnhud-dashboard-help">Retained published contributions for this Person. Individual raw-player statistics above remain separate.</p>';
+      body+='<p role="note">'+(suspended?'Combined Career is unavailable until these linked accounts pass the safety checks.':(caps.localLedger?(s.review?'The saved linked accounts passed the safety checks. The proposed link is checked separately below.':'The linked accounts passed the saved Career checks; this does not verify ownership.'):'Retained published Career eligibility reported; this does not verify ownership.'))+(suspended?' '+esc(eligibilityMessage(e)):'')+'</p>';
+      body+='<section class="pnhud-person-career" aria-label="Combined Career"><h4>'+({'historical-session':'Person historical Session contributions',recent:'Recent retained Sessions',trends:'Historical Session Trends'}[s.statisticsScope]||'Combined Career')+'</h4><p class="pnhud-dashboard-help">Includes saved hands from the eligible linked accounts listed above. Rates use the original counters, not an average of account percentages. Individual Career shows only the selected PokerNow player ID.</p>';
       if(caps.history){
         body+='<label>Statistics scope <select data-person-field="statisticsScope"'+disabled+'><option value="career"'+(s.statisticsScope==='career'?' selected':'')+'>All retained Career</option><option value="historical-session"'+(s.statisticsScope==='historical-session'?' selected':'')+'>One historical Session</option>'+(caps.recent?'<option value="recent"'+(s.statisticsScope==='recent'?' selected':'')+'>Recent retained Sessions</option><option value="trends"'+(s.statisticsScope==='trends'?' selected':'')+'>Historical Session Trends</option>':'')+'<option disabled>Live Session · authority unavailable</option></select></label>';
         if(['recent','trends'].includes(s.statisticsScope))body+='<label>Retained Sessions <select data-person-field="recentCount"'+disabled+'>'+[1,3,5,10].map(function(n){return '<option value="'+n+'"'+(n===s.recentCount?' selected':'')+'>'+n+'</option>';}).join('')+'</select></label><p>Ordered by last retained contribution. Whole-table dates and completeness are not certified.</p>';
@@ -307,22 +307,22 @@
         body+='<p class="pnhud-dashboard-help">FCBet is flop continuation bet (Dashboard CBet). --- means unavailable, not zero.</p>';
       }else body+='<p role="status">'+esc(s.career.status==='LOADING'?s.career.reason:suspended?'Combined Career suspended or unavailable. '+eligibilityMessage(e):s.career.expiresAt?'Combined Career is stale or expired. Load again.':s.career.reason)+'</p>';
       if(s.trendReturn&&s.trendReturn.personId===s.personId&&s.trendReturn.sessionId===s.sessionId)body+=button('trend-back','Back to retained Trends',undefined,suspended||s.career.status==='LOADING');
-      body+=button('career',s.career.status==='LOADING'?'Checking statistics…':s.statisticsScope==='historical-session'?'Load selected Session contributions':'Load / refresh combined Career',undefined,!caps.career||suspended||s.career.status==='LOADING')+(caps.career?'':'<p>Native grouped Career adapter unavailable.</p>')+'<p class="pnhud-dashboard-help">Pending saves, live Sessions and missing history are outside the published policy.</p></section>';
+      body+=button('career',s.career.status==='LOADING'?'Checking statistics…':s.statisticsScope==='historical-session'?'Load selected Session contributions':'Load / refresh combined Career',undefined,!caps.career||suspended||s.career.status==='LOADING')+(caps.career?'':'<p>Native grouped Career adapter unavailable.</p>')+'<p class="pnhud-dashboard-help">Pending saves, live Sessions and missing history are not included in these checks.</p></section>';
     }
-    if(!caps.link)body+='<p>Person linking service unavailable.</p>';
+    if(!caps.link)body+='<p>Account linking service unavailable.</p>';
     if(s.review){
-      body+='<div class="pnhud-person-confirmation" role="group" aria-label="Review Person membership">';
-      if(s.review.kind==='unlink')body+='<p>Unlink '+esc(label(s.review.rawId))+' from this Person? Individual statistics and Career records stay intact.</p>'+button('confirm-unlink','Confirm unlink');
+      body+='<div class="pnhud-person-confirmation" role="group" aria-label="Review linked accounts">';
+      if(s.review.kind==='unlink')body+='<p>Unlink '+esc(label(s.review.rawId))+' from these linked accounts? Combined Career will exclude this account. Individual statistics, notes and Career records stay intact.</p>'+button('confirm-unlink','Confirm unlink');
       else{
         var preview=s.review.preview;
-        body+='<p>'+(caps.localLedger?'Person: <strong>'+esc(preview.assignedName||p&&p.assignedName||(s.review.create?'New Person':'Unnamed Person — save a name above'))+'</strong>':'Proposed Person '+esc(preview.personId))+'</p><ul>'+preview.proposedMembers.map(function(id){return '<li>'+esc(label(id))+'</li>';}).join('')+'</ul><p id="pnhud-person-review-help">Checks cover retained published Career history only. Pending saves, live Sessions and missing history are not covered. A review is valid for at most two minutes and until saved data changes.</p>';
-        body+='<label><input type="checkbox" data-person-field="assertion" aria-describedby="pnhud-person-review-help"'+(s.assertion?' checked':'')+disabled+'> I explicitly confirm these IDs represent the same person.</label><div id="pnhud-person-confirm-reason" role="status" aria-live="polite">'+(confirmable?'<p>Ready to save this reviewed association.</p>':'<ul>'+issues.map(function(i){return '<li data-person-blocker="'+esc(i.code)+'">'+esc(i.message)+'</li>';}).join('')+'</ul>')+'</div>'+button('confirm',s.review.create?'Confirm create':s.review.renew?'Confirm validation':'Confirm link',undefined,!confirmable,undefined,'pnhud-person-confirm-reason');
+        body+='<p>'+(caps.localLedger?'Linked accounts name: <strong>'+esc(preview.assignedName||p&&p.assignedName||(s.review.create?'New group':'Unnamed group — save a name above'))+'</strong>':'Proposed Person '+esc(preview.personId))+'</p><h3>Review these PokerNow accounts</h3><ul>'+preview.proposedMembers.map(function(id){return '<li>'+esc(label(id))+'</li>';}).join('')+'</ul><p id="pnhud-person-review-help">Checks cover saved Career history only. Pending saves, live Sessions and missing history are not covered. A review is valid for at most two minutes and until saved data changes.</p>';
+        body+='<label><input type="checkbox" data-person-field="assertion" aria-describedby="pnhud-person-review-help"'+(s.assertion?' checked':'')+disabled+'> I explicitly confirm these IDs represent the same person.</label><div id="pnhud-person-confirm-reason" role="status" aria-live="polite">'+(confirmable?'<p>Ready to save this reviewed association.</p>':'<ul>'+issues.map(function(i){return '<li data-person-blocker="'+esc(i.code)+'">'+esc(i.message)+'</li>';}).join('')+'</ul>')+'</div>'+button('confirm',s.review.create?(caps.localLedger?'Confirm group':'Confirm create'):s.review.renew?(caps.localLedger?'Confirm safety check':'Confirm validation'):'Confirm link',undefined,!confirmable,undefined,'pnhud-person-confirm-reason');
       }
       body+=button('cancel','Cancel')+'</div>';
     }
-    return (caps.localLedger?'<section class="pnhud-dashboard-section pnhud-person-linking"':'<details class="pnhud-dashboard-section pnhud-person-linking"')+' data-person-raw-key="'+esc(JSON.stringify([typeof s.rawId,s.rawId]))+'"'+(s.expanded?' open':'')+'>'+(caps.localLedger?'<h2>2. Create or choose a Person</h2>':'<summary>Manage Person · development only</summary>')+'<div>'+body+
+    return (caps.localLedger?'<section class="pnhud-dashboard-section pnhud-person-linking"':'<details class="pnhud-dashboard-section pnhud-person-linking"')+' data-person-raw-key="'+esc(JSON.stringify([typeof s.rawId,s.rawId]))+'"'+(s.expanded?' open':'')+'>'+(caps.localLedger?'<h2>2. Create or choose linked accounts</h2>':'<summary>Manage Person · development only</summary>')+'<div>'+body+
       '<p class="pnhud-dashboard-help">Individual account statistics remain separate. '+(caps.recent?'Retained History, Recent and Trends require fresh validation. Live Session grouping is unavailable.':caps.history?'Historical scope requires a fresh native read. Live Session, Recent and Trends totals are unavailable.':caps.career?'Grouped Session, Recent, History and Trends totals are unavailable.':'Grouped Career totals are unavailable in this UI; grouped Session totals are unavailable.')+'</p>'+(caps.career?'':'<button type="button" data-person-action="grouped" disabled>Grouped statistics unavailable</button> ')+
-      '<button type="button" data-person-action="refresh"'+(s.busy||s.unavailableReason?' disabled':'')+'>Refresh identity</button><p id="pnhud-person-operation-status" role="status" aria-live="polite" aria-atomic="true">'+esc(s.status==='Accounts linked successfully'?'':s.status)+'</p></div>'+(caps.localLedger?'</section>':'</details>');
+      '<button type="button" data-person-action="refresh"'+(s.busy||s.unavailableReason?' disabled':'')+'>Refresh saved accounts</button><p id="pnhud-person-operation-status" role="status" aria-live="polite" aria-atomic="true">'+esc(s.status==='Accounts linked successfully'?'':s.status)+'</p></div>'+(caps.localLedger?'</section>':'</details>');
   }
   return Object.freeze({createAdapter:createAdapter,createController:createController,confirmationIssues:confirmationIssues});
 });

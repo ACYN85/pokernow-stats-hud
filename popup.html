@@ -2,12 +2,25 @@
 <html lang="en">
   <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PokerNow Stats HUD</title><link rel="stylesheet" href="popup.css"></head>
   <body><main>
-    <h1>PokerNow Stats HUD</h1>
-    <p id="pnhud-popup-status" role="status" aria-live="polite">Loading HUD state…</p>
-    <button id="pnhud-toggle-hud" type="button" aria-pressed="false" disabled>HUD on/off</button>
-    <button id="pnhud-open-settings" type="button">Open Settings</button>
-    <p id="pnhud-popup-feedback" role="status" aria-live="polite">Settings opens on your active PokerNow table.</p>
-    <p id="pnhud-compatibility-scope" hidden>Compatibility build · V1.5 live tracking</p>
-    <p class="build-id" id="pnhud-popup-build-id">Build unavailable</p>
+    <header><h1>PokerNow <span>Stats HUD</span></h1></header>
+    <section class="visibility-card" aria-label="Table status">
+      <p class="eyebrow">Current table</p>
+      <p id="pnhud-popup-status" role="status" aria-live="polite">Checking table…</p>
+      <p id="pnhud-popup-tracking" class="tracking-help">Waiting for table data</p>
+      <dl class="popup-counts"><div><dt>Saved Session hands</dt><dd id="pnhud-session-hands">Not loaded</dd></div><div><dt>Career players</dt><dd id="pnhud-tracked-players">Not loaded</dd></div></dl>
+      <p class="tracking-help">Status reflects table data only.</p>
+    </section>
+    <section id="pnhud-popup-recovery" class="recovery" hidden>
+      <p class="eyebrow">Table controls unavailable</p>
+      <p id="pnhud-popup-visibility">Loading HUD state…</p>
+
+      <button id="pnhud-toggle-hud" type="button" aria-pressed="false" disabled>HUD on/off</button>
+      <button id="pnhud-open-settings" type="button">Open table Settings <span aria-hidden="true">↗</span></button>
+    </section>
+    <p id="pnhud-popup-feedback" role="status" aria-live="polite"></p>
+    <footer>
+      <p id="pnhud-compatibility-scope" hidden>Compatibility mode · Tracking engine: legacy V1.5</p>
+      <p class="build-id" id="pnhud-popup-build-id">Build unavailable</p>
+    </footer>
   </main><script src="runtimeScope.js"></script><script src="settingsUi.js"></script><script src="popup.js"></script></body>
 </html>

@@ -104,10 +104,19 @@
     Object.keys(rawPlayers).forEach(function (playerId) { players[String(playerId)] = { stack: stackValue(rawPlayers[playerId]) }; });
     var previousPot = findPot(previousSnapshot);
     var currentPot = findPot(currentSnapshot);
+    var actor = previousSnapshot && (previousSnapshot.pITT || previousSnapshot.cPI);
+    var incoming = metadata.incomingPatch || {}, wager = actor && incoming.tB && incoming.tB[actor];
+    var cents = typeof wager === 'number' ? Math.round(wager * 100) : NaN;
+    var exactWager = Number.isSafeInteger(wager) || Number.isSafeInteger(cents) && cents / 100 === wager;
+    var cappedCallActor = actor && currentSnapshot.hI && currentSnapshot.hI === previousSnapshot.hI &&
+      previousSnapshot.pGS && previousSnapshot.pGS[actor] === 'inGame' &&
+      incoming.pGS && incoming.pGS[actor] === 'allIn' && exactWager && wager > 0 &&
+      previousSnapshot.players && previousSnapshot.players[actor] && previousSnapshot.players[actor].stack === wager ? actor : null;
     return {
       recordId: metadata.recordId,
       timestamp: metadata.timestamp,
       players: players,
+      cappedCallActor: cappedCallActor,
       tB: normalizeTbMap(tB),
       cPI: findScalar(currentSnapshot, ['cPI']),
       pITT: findScalar(currentSnapshot, ['pITT']),

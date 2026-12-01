@@ -15,8 +15,23 @@
     return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   }
 
-  function semanticKey(event) {
-    return [event.player, event.action, event.street, Number(event.amount || 0)].join('|');
+  function semanticKey(event, roster) {
+    var id = playerIdentity(event.playerId) || (roster && roster.names.get(event.player));
+    return JSON.stringify([id ? ['id',id] : ['name',event.player], event.action, event.street, Number(event.amount || 0)]);
+  }
+
+  function playerIdentity(value) {
+    return value === null || value === undefined || String(value) === '' ? null : String(value);
+  }
+
+  function participantKey(participants, playerId, name) {
+    var id = playerIdentity(playerId);
+    var keys = Object.keys(participants);
+    var knownKey = id && keys.find(key => playerIdentity(participants[key].playerId) === id);
+    if (knownKey) return knownKey;
+    var names = keys.filter(key => participants[key].name === name);
+    if (names.length !== 1) return null;
+    return !id || !playerIdentity(participants[names[0]].playerId) ? names[0] : null;
   }
 
   function createState(options) {
@@ -60,18 +75,29 @@
     var hand = ensureHand(state, handId, participant && participant.timestamp);
     var name = participant && participant.name;
     if (!name) return { included: false, reason: 'participant has no mapped name', hand: hand };
-    var key = String(name);
-    var existing = hand.participants[key];
+    name = String(name);
+    var key = participantKey(hand.participants,participant.playerId,name);
+    var existing = key && hand.participants[key];
     if (!existing) {
+      if (!playerIdentity(participant.playerId) && Object.values(hand.participants).some(player => player.name === name)) {
+        return { included: false, reason: 'display name matches multiple dealt participants', hand: hand };
+      }
+      // Unique names keep their existing checkpoint keys. A second stable ID
+      // with the same display name gets its own slot.
+      key = name;
+      while (Object.hasOwn(hand.participants,key) || key === '__proto__') key += ':';
       hand.participants[key] = {
-        playerId: participant.playerId === undefined ? null : String(participant.playerId),
-        name: key,
+        playerId: playerIdentity(participant.playerId),
+        name: name,
         evidence: [participant.evidence],
         status: participant.status || null,
         includedAt: Number(participant.timestamp || Date.now())
       };
     } else if (participant.evidence && !existing.evidence.includes(participant.evidence)) {
       existing.evidence.push(participant.evidence);
+    }
+    if (existing && !playerIdentity(existing.playerId) && participant.playerId != null) {
+      existing.playerId = playerIdentity(participant.playerId);
     }
     hand.updatedAt = Number(participant.timestamp || Date.now());
     hand.observedAfterRecovery = true;
@@ -82,7 +108,7 @@
     if (!event || !event.handId || !event.player) return { staged: false, reason: 'event lacks hand ID or player' };
     var hand = ensureHand(state, event.handId, event.timestamp);
     var participantResult = addParticipant(state, event.handId, {
-      playerId: evidence && evidence.playerId,
+      playerId: evidence?.playerId ?? event.playerId,
       name: event.player,
       evidence: evidence && evidence.reason || ('verified ' + event.action + ' action'),
       status: evidence && evidence.status,
@@ -98,21 +124,35 @@
     return { staged: !duplicate, duplicate: duplicate, hand: hand, participant: participantResult.participant };
   }
 
-  function mergeHandEvents(existing, incoming) {
+  function mergeHandEvents(existing, incoming, roster) {
     var result = existing.slice();
     var existingCounts = new Map();
     existing.forEach(function (event) {
-      var key = semanticKey(event);
+      var key = semanticKey(event, roster);
       existingCounts.set(key, (existingCounts.get(key) || 0) + 1);
     });
     var incomingCounts = new Map();
     incoming.forEach(function (event) {
-      var key = semanticKey(event);
+      var key = semanticKey(event, roster);
       var occurrence = (incomingCounts.get(key) || 0) + 1;
       incomingCounts.set(key, occurrence);
       if (occurrence > (existingCounts.get(key) || 0)) result.push(clone(event));
     });
     return result;
+  }
+
+  function retainedRoster(events) {
+    var ids = new Set(events.map(event => playerIdentity(event.playerId)).filter(Boolean));
+    if (ids.size < 2 || !events.every(event => event.playersDealtCount === ids.size &&
+      event.playersDealtCountVersion === 1 && event.playersDealtCountSource === 'finalized-hand-participants')) return null;
+    var names = new Map();
+    for (var event of events) {
+      var id = playerIdentity(event.playerId);
+      if (!id) continue;
+      if (!names.has(event.player)) names.set(event.player,id);
+      else if (names.get(event.player) !== id) names.set(event.player,null);
+    }
+    return {ids:ids,names:names};
   }
 
   // Staged events never contribute to statistics. Only verified settlement or the
@@ -131,26 +171,35 @@
     // preserve original staging ordinals without adding a property to the hand.
     // This metadata never changes legacy participant filtering or event merging.
     var witnessEventSources = hand.sessionParticipationCapture || options && options.observeEventSources === true ? [] : null;
+    var represented = new Set();
     var staged = hand.events.filter(function (event, ordinal) {
-      var included = participants.includes(String(event.player));
+      var key = participantKey(hand.participants,event.playerId,String(event.player));
+      var included = key !== null;
+      if (included) represented.add(key);
       if (included && witnessEventSources) witnessEventSources.push(ordinal);
       return included;
     });
     var wasFinalized = state.finalizedHandIds.has(handId);
     var existingForHand = [];
     var retainedEvents = null;
+    var firstExistingIndex = -1;
     var fullHistoryScans = 0;
     if (wasFinalized) {
       retainedEvents = [];
       fullHistoryScans = 1;
-      state.finalizedEvents.forEach(function (event) {
-        if (String(event.handId) === handId) existingForHand.push(event);
+      state.finalizedEvents.forEach(function (event, index) {
+        if (String(event.handId) === handId) {
+          if (firstExistingIndex === -1) firstExistingIndex = index;
+          existingForHand.push(event);
+          represented.add(participantKey(hand.participants,event.playerId,String(event.player)));
+        }
         else retainedEvents.push(event);
       });
     }
-    participants.forEach(function (player) {
-      if (!staged.some(function (event) { return event.player === player; }) && !existingForHand.some(function (event) { return event.player === player; })) {
-        staged.push({ handId: handId, playerId: hand.participants[player].playerId, player: player, action: 'dealt', street: 'preflop', amount: 0, timestamp: Number(timestamp || hand.updatedAt || Date.now()) });
+    participants.forEach(function (key) {
+      var player = hand.participants[key];
+      if (!represented.has(key)) {
+        staged.push({ handId: handId, playerId: player.playerId, player: player.name, action: 'dealt', street: 'preflop', amount: 0, timestamp: Number(timestamp || hand.updatedAt || Date.now()) });
         if (witnessEventSources) witnessEventSources.push(null);
       }
     });
@@ -159,14 +208,33 @@
       playersDealtCountVersion: 1,
       playersDealtCountSource: 'finalized-hand-participants'
     };
-    var mergedForHand = mergeHandEvents(existingForHand, staged).map(function (event) {
-      return Object.assign({}, event, tableContextFact);
-    });
+    var roster = wasFinalized && retainedRoster(existingForHand);
+    if (roster) {
+      staged = staged.filter(event => playerIdentity(event.playerId) || roster.names.get(event.player) !== null);
+    }
+    var mergedForHand = mergeHandEvents(existingForHand, staged, roster);
+    // A partial log replay cannot replace finalized table size or create a
+    // previously missing historical table-size fact.
+    for (var i = existingForHand.length; i < mergedForHand.length; i++) {
+      if (!wasFinalized) mergedForHand[i] = Object.assign({},mergedForHand[i],tableContextFact);
+      else if (roster && roster.ids.has(playerIdentity(mergedForHand[i].playerId))) {
+        mergedForHand[i] = Object.assign({},mergedForHand[i],tableContextFact,{playersDealtCount:roster.ids.size});
+      }
+    }
     var addedEvents = mergedForHand.slice(existingForHand.length);
     var finalizedRangeStart;
-    if (wasFinalized) {
+    if (wasFinalized && !addedEvents.length) {
+      // A replay with no new evidence leaves the original chronology intact.
+      var contiguous = existingForHand.every((row,i) => state.finalizedEvents[firstExistingIndex+i] === row);
+      finalizedRangeStart = contiguous && firstExistingIndex >= 0 ? firstExistingIndex : null;
+    } else if (wasFinalized) {
       finalizedRangeStart = retainedEvents.length;
-      state.finalizedEvents.splice.apply(state.finalizedEvents, [0, state.finalizedEvents.length].concat(retainedEvents, mergedForHand));
+      // Preserve the shared array without passing an entire Session as
+      // arguments to splice. Large restored histories exceed that limit.
+      var events = state.finalizedEvents;
+      events.length = retainedEvents.length + mergedForHand.length;
+      retainedEvents.forEach(function (event, index) { events[index] = event; });
+      mergedForHand.forEach(function (event, index) { events[finalizedRangeStart + index] = event; });
     } else {
       finalizedRangeStart = state.finalizedEvents.length;
       Array.prototype.push.apply(state.finalizedEvents, mergedForHand);
@@ -281,9 +349,15 @@
       hand.handId = toHandId;
       hand.events = hand.events.map(function (event) { return Object.assign({}, event, { handId: toHandId }); });
       if (targetHand) {
-        Object.keys(targetHand.participants || {}).forEach(function (name) {
-          if (!hand.participants[name]) hand.participants[name] = targetHand.participants[name];
-          else (targetHand.participants[name].evidence || []).forEach(function (reason) { if (!hand.participants[name].evidence.includes(reason)) hand.participants[name].evidence.push(reason); });
+        Object.entries(targetHand.participants || {}).forEach(function ([name,participant]) {
+          var key = participantKey(hand.participants,participant.playerId,participant.name);
+          if (!key) {
+            key = name;
+            while (Object.hasOwn(hand.participants,key) || key === '__proto__') key += ':';
+            hand.participants[key] = participant;
+          } else (participant.evidence || []).forEach(function (reason) {
+            if (!hand.participants[key].evidence.includes(reason)) hand.participants[key].evidence.push(reason);
+          });
         });
         hand.events = mergeHandEvents(hand.events, targetHand.events || []);
         hand.updatedAt = Math.max(Number(hand.updatedAt || 0), Number(targetHand.updatedAt || 0));

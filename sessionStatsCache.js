@@ -31,9 +31,15 @@
     state.invalidations.push({ revision: state.revision, reason: String(reason || 'authoritative finalized-session data changed') });
     if (state.invalidations.length > 25) state.invalidations.shift();
   }
-  function advance(state, reason) {
+  function advance(state, reason, advanceValue) {
     state.revision += 1;
+    var previous = advanceValue ? Array.from(state.entries) : [];
     state.entries.clear();
+    previous.forEach(function (entry) {
+      var query = entry[0].slice(entry[0].indexOf('|') + 1);
+      var value = advanceValue(JSON.parse(query), entry[1]);
+      if (value !== undefined) state.entries.set(state.revision + '|' + query, value);
+    });
     state.lastInvalidationReason = String(reason || 'authoritative finalized-session data changed');
     recordInvalidation(state, state.lastInvalidationReason);
     return state.revision;
