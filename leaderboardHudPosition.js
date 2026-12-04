@@ -3,7 +3,7 @@
   'use strict';
 
   var VERSION = 1;
-  var DEFAULTS = Object.freeze({ version: VERSION, x: null, y: null, locked: false });
+  var DEFAULTS = Object.freeze({ version: VERSION, anchor: 'right', x: null, y: null, locked: false });
   var VIEWPORT_GAP = 8;
   var DEFAULT_TOP = 10;
   var DEFAULT_RIGHT = 10;
@@ -12,11 +12,20 @@
     return typeof value === 'number' && Number.isFinite(value);
   }
 
-  function normalize(stored) {
+  function normalize(stored, viewport) {
     var validObject = Boolean(stored && typeof stored === 'object' && !Array.isArray(stored) && stored.version === VERSION);
     var coordinatesValid = validObject && finite(stored.x) && finite(stored.y);
+    var anchor = !coordinatesValid ? 'right' : stored.anchor;
+    if (anchor !== 'right' && anchor !== 'custom') {
+      // Older records lacked provenance. Only recognizable default top bands
+      // in the old right-side width envelope are recovered as right-anchored.
+      var legacyTop = [10, 18, 58].some(function (top) { return Math.abs(stored.y - top) <= 1; });
+      var legacyRightSide = viewport && stored.x >= Math.max(viewport.width / 2, viewport.width - 578);
+      anchor = legacyTop && legacyRightSide ? 'right' : 'custom';
+    }
     return {
       value: {
+        anchor: anchor,
         version: VERSION,
         x: coordinatesValid ? stored.x : null,
         y: coordinatesValid ? stored.y : null,
@@ -53,7 +62,7 @@
   }
 
   function equal(left, right) {
-    return Boolean(left && right && left.version === right.version && left.x === right.x && left.y === right.y && left.locked === right.locked);
+    return Boolean(left && right && left.version === right.version && left.x === right.x && left.y === right.y && left.locked === right.locked && left.anchor === right.anchor);
   }
 
   var api = Object.freeze({

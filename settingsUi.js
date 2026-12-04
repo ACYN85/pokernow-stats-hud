@@ -3,13 +3,14 @@
   'use strict';
 
   var VERSION = 12;
+  var MIN_OPACITY_PERCENT = 50;
   // diagnostics remains a valid saved/deep-linked section, outside primary nav.
   var SECTIONS = Object.freeze(['general', 'overlay', 'hud', 'pot-odds', 'players', 'widgets', 'appearance', 'career-data', 'about', 'diagnostics']);
   var HUD_SIZES = Object.freeze(['small', 'default', 'large']);
   var OPPORTUNITY_STATS_LAYOUTS = Object.freeze(['combined', 'stacked']);
   var SEAT_HUD_STAT_SOURCES = Object.freeze(['session', 'career']);
   var SIZE_PRESETS = Object.freeze({
-    small: Object.freeze({ baseWidth: 136, perStatWidth: 48, minWidth: 270, maxWidth: 380 }),
+    small: Object.freeze({ baseWidth: 136, perStatWidth: 48, minWidth: 270, maxWidth: 420 }),
     default: Object.freeze({ baseWidth: 170, perStatWidth: 64, minWidth: 320, maxWidth: 520 }),
     large: Object.freeze({ baseWidth: 200, perStatWidth: 76, minWidth: 380, maxWidth: 640 })
   });
@@ -114,7 +115,7 @@
     var inner = panelColor(preference.panelTheme) || panelColor(preference.accentTheme) || LEGACY_THEMES.teal;
     var light = luminance(inner.panel) > 0.5;
     var foreground = inner.foreground || '#ecfdf5';
-    // At 75%, even the opposite extreme of table backing must leave the accent legible.
+    // Include a sample of table show-through alongside the opaque accent surfaces.
     var surfaces = [inner.panel, inner.control, mix(inner.panel, light ? '#000000' : '#ffffff', .25)];
     var accent = outer.color;
     for (var step = 1; step <= 10 && surfaces.some(function (surface) { return contrast(accent, surface) < 4.5; }); step += 1) {
@@ -145,7 +146,7 @@
     function opacityField(name) {
       var raw = source[name];
       var effective = typeof raw === 'number' && Number.isFinite(raw)
-        ? Math.round(Math.max(0.75, Math.min(1, raw)) * 100) / 100
+        ? Math.round(Math.max(MIN_OPACITY_PERCENT / 100, Math.min(1, raw)) * 100) / 100
         : DEFAULTS[name];
       if (Object.prototype.hasOwnProperty.call(source, name) && effective !== raw) invalidFields.push(name);
       return effective;
@@ -230,7 +231,7 @@
     var esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     var controls='';
     if(section==='appearance'){
-      ['settingsBackgroundOpacity','dashboardBackgroundOpacity','hudOpacity'].forEach(function(key){controls+='<label class="pnhud-settings-field"><span>'+({settingsBackgroundOpacity:'Settings opacity',dashboardBackgroundOpacity:'Dashboard opacity',hudOpacity:'HUD opacity'})[key]+'</span><input data-native-preference="'+key+'" type="range" min="75" max="100" step="1" value="'+Math.round(value[key]*100)+'"></label>';});
+      ['settingsBackgroundOpacity','dashboardBackgroundOpacity','hudOpacity'].forEach(function(key){controls+='<label class="pnhud-settings-field"><span>'+({settingsBackgroundOpacity:'Settings opacity',dashboardBackgroundOpacity:'Dashboard opacity',hudOpacity:'HUD opacity'})[key]+'</span><input data-native-preference="'+key+'" type="range" min="'+MIN_OPACITY_PERCENT+'" max="100" step="1" value="'+Math.round(value[key]*100)+'"></label>';});
       controls+='<label class="pnhud-settings-field">Accent<select data-native-preference="accentTheme">'+Object.keys(ACCENT_THEMES).map(k=>'<option value="'+k+'"'+(value.accentTheme===k?' selected':'')+'>'+ACCENT_THEMES[k].label+'</option>').join('')+'</select></label>';
     }else if(['general','overlay','hud'].includes(section)){
       controls='<p>Visibility changes apply to the selected native HUD. Statistics require a current explicit HUD refresh. Pot Odds stays disabled when the current source cannot authenticate the local player or decision.</p>';
@@ -245,6 +246,7 @@
   var api = Object.freeze({
     renderNative:renderNative,
     VERSION: VERSION,
+    MIN_OPACITY_PERCENT: MIN_OPACITY_PERCENT,
     SECTIONS: SECTIONS,
     HUD_SIZES: HUD_SIZES,
     OPPORTUNITY_STATS_LAYOUTS: OPPORTUNITY_STATS_LAYOUTS,

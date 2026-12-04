@@ -162,9 +162,18 @@
 
   function compactStatStripHtml(stats, displayedStatIds, renderItem) {
     var ids = Array.isArray(displayedStatIds) ? displayedStatIds : overlayStats.DEFAULT_DISPLAYED_STAT_IDS;
-    return rowItems(overlayStats.definitionsFor(ids), stats).map(function (item) {
-      return '<span class="pnhud-seat-stat-segment">' + renderItem(item) + '</span>';
-    }).join('');
+    var items = rowItems(overlayStats.definitionsFor(ids), stats);
+    var remainingRows = Math.ceil(items.length / 4);
+    var rows = [];
+    for (var start = 0; remainingRows > 0; remainingRows -= 1) {
+      var end = start + Math.ceil((items.length - start) / remainingRows);
+      var segments = items.slice(start, end).map(function (item) {
+        return '<span class="pnhud-seat-stat-segment">' + renderItem(item) + '</span>';
+      }).join('');
+      rows.push('<span class="pnhud-seat-stat-line">' + segments + '</span>');
+      start = end;
+    }
+    return rows.join('');
   }
 
   function compactStatRows(stats, displayedStatIds) {

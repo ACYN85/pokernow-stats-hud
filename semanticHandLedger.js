@@ -213,9 +213,10 @@
     function check(code, passed) {
       if (!passed) { valid = false; if (failures && !failures.includes(code)) failures.push(code); }
     }
-    // A null or absent ante carries no amount. The zero pool and unchanged
-    // per-seat stacks must still independently prove a zero-ante opening.
-    var ante = chipUnits(current.ante ?? 0);
+    // The legacy merge retains an explicit deletion as a marker, even when
+    // subsequent patches omit the field. Like null or absence, that marker
+    // supplies no amount. The pool and stacks must still prove a zero ante.
+    var ante = chipUnits(current.ante === CLEANUP_SENTINEL ? 0 : current.ante ?? 0);
     var pool = chipUnits(current.pot);
     var roster = Array.isArray(patch.iHPI) ? patch.iHPI : [];
     var small = current.sBPI, big = current.bBPI;

@@ -1,18 +1,11 @@
-# Privacy and local data
+# V1.7.1 privacy and local data
 
-PokerNow Stats HUD observes the two HTTPS PokerNow game-page origins listed in its manifest. The extension's page hook observes the site's existing WebSocket traffic. Relevant fields include game and hand identifiers, player identifiers and names, seats, stacks, actions, visible card and board evidence, settlement and lifecycle state. The extension also reads page elements used for identity presentation, rendering and supported diagnostics.
+PokerNow Stats HUD processes existing PokerNow WebSocket observations on the `pokernow.com` and `www.pokernow.com` HTTPS game pages. The local relay can include game and hand IDs, player IDs and names, seats, stacks, betting actions, public board and shown-card evidence, and settlement and lifecycle information. The HUD reads relevant page elements for layout and player mapping. Ordinary page traffic still goes to PokerNow.
 
-Session history and bounded recovery state use local Chrome extension storage. Career contributions and metadata use local IndexedDB. Preferences, widget state, player notes, assigned names and account links use the corresponding local extension stores. The extension code contains no external upload or analytics endpoint. PokerNow continues to operate its own network connections. Local page-world scripts can observe page message traffic.
+The public compatibility runtime does not add fetch, XMLHttpRequest, beacon, arbitrary-message or custom-event capture. It does not log raw WebSocket frames. The optional Diagnostic DEV recorder, its consent controls, and private diagnostic data are excluded.
 
-The public package omits the automatic DEV source flight recorder and its retention and export plumbing. User-triggered troubleshooting can still collect game, player and transport details. Opt-in deep pause diagnostics may observe additional categories of page request and message data. Review exported diagnostics before sharing. Backups, CSV files and copies can contain player names, typed IDs or statistics. Keep private exports under your control.
+Chrome extension storage retains preferences, widget positions, player notes, live Session data and recoverable Career writes. Extension-origin IndexedDB retains Career records and supported identity information. Storage is scoped to the extension and browser profile. Chrome permissions are storage, alarms, unlimited storage and active tab. The active-tab permission supports the popup's interaction with the current PokerNow tab.
 
-| Permission | Use |
-| --- | --- |
-| storage | Session data and settings |
-| unlimitedStorage | Local Career and other durable extension data |
-| alarms | Background maintenance and recovery |
-| activeTab | Existing popup actions and messaging to the active table |
+Backups, CSV downloads and supported local exports are user-initiated. Career and Person backups have different scopes, and both exclude player notes, preferences and live Session checkpoints. Exported files are readable by whoever receives them. Review them before sharing.
 
-Page injection is limited to `https://pokernow.com/games/*` and `https://www.pokernow.com/games/*`. The manifest has no external backend host permission, externally connectable API or web-accessible resource registration.
-
-Career backups can preserve Career history. The supported Person + Career format can also preserve portable identity metadata. Notes, settings and live Session checkpoints require separate protection. A changed extension identity, clearing local data, removing the browser profile or uninstalling can cause loss of access to saved data.
+The extension does not upload its stored statistics or notes. Communication between the page hook and isolated extension code uses page messages observable by scripts on that page.

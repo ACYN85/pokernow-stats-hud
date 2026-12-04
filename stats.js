@@ -933,6 +933,7 @@
     var completedRevision = nextRevision;
     var inFlight = null;
     var pending = null;
+    var separated = [];
     var history = [];
     var maxHistory = Math.max(1, Number(options.maxHistory || 50));
     // Optional dormant admission hooks use this same queue/scheduler. Ordinary
@@ -964,7 +965,7 @@
         inFlight = null;
         if (pending) {
           var next = pending;
-          pending = null;
+          pending = separated.shift() || null;
           start(next);
         }
         if (callbackFailure) throw callbackFailure.failure;
@@ -1030,12 +1031,17 @@
       };
       if (!inFlight) start(item);
       else {
-        if (pending) {
-          item.payload = Object.assign({}, pending.payload, item.payload);
-          item.callbacks = pending.callbacks.concat(item.callbacks);
-        } else item.payload = Object.assign({}, inFlight.payload, item.payload);
-        pending = item;
-        record({ type: 'coalesced', revision: item.revision });
+        var prior = separated.at(-1) || pending || inFlight;
+        if (options.separate && options.separate(prior.payload, item.payload)) {
+          if (pending) separated.push(item);
+          else pending = item;
+        } else {
+          item.payload = Object.assign({}, prior.payload, item.payload);
+          if (prior !== inFlight) item.callbacks = prior.callbacks.concat(item.callbacks);
+          if (separated.length) separated[separated.length - 1] = item;
+          else pending = item;
+          record({ type: 'coalesced', revision: item.revision });
+        }
       }
       return item.revision;
     }

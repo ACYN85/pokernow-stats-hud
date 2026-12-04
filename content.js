@@ -1,7 +1,7 @@
 /* Shared PokerNow game-page scope contract for one Chrome execution world. */
 (function (root) {
   'use strict';
-  var PNHUD_BUILD_ID = 'v1.7.0-compatibility-20261130-final';
+  var PNHUD_BUILD_ID = 'v1.7.1-compatibility-20261203-final';
   // Set only by the explicit local compatibility-candidate assembly.
   var PNHUD_COMPATIBILITY_ONLY = true;
   var PNHUD_COMPATIBILITY_PERSON_POLICY = "manual-opaque-ledger-v1";
@@ -70,7 +70,7 @@
   var PNHUD_EXTENSION_ID = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id || 'unavailable';
   var runtimeScopeFallbackActive = false;
   // The optional module is loaded only by a diagnostic DEV package, never by
-  // the production manifest. Diagnostic DEV capture starts automatically.
+  // the production manifest. The DEV popup owns recording authorization.
   var sourceFlightRecorder = globalThis.PokerSourceFlightRecorder &&
     globalThis.PokerNowRuntimeScope && globalThis.PokerNowRuntimeScope.compatibilityOnly === true &&
     /DEV VERSION/.test(chrome.runtime.getManifest().name)
@@ -432,10 +432,13 @@
     overlayStatPreferences: 'overlayStatPreferences',
     leaderboardStatPreferences: 'leaderboardStatPreferences',
     leaderboardHudPosition: 'leaderboardHudPosition',
+    settingsPanelSize: 'pnhudSettingsPanelSizeV1',
+    leaderboardPanelSize: 'pnhudLeaderboardPanelSizeV1',
     hudUiPreferences: 'hudUiPreferences',
     diagnosticsLevel: 'pokerNowHudDiagnosticsLevel',
     pauseLifecycleCaptureEnabled: 'pokerNowHudPauseLifecycleCaptureEnabled',
-    playerNotes: 'pokerNowHudPlayerNotesV1'
+    playerNotes: 'pokerNowHudPlayerNotesV1',
+    playerNoteRevisions: 'pokerNowHudPlayerNoteRevisionsV1'
   };
   // A local routing boundary. These labels are not authenticated Chrome sender
   // evidence and the existing DOM lease is not a room-wide producer fence.
@@ -465,6 +468,11 @@
       return { queuedWrites: (queue.inFlightRevision === null ? 0 : 1) + (queue.pendingRevision === null ? 0 : 1) + (queue.admissionPending || 0), resetPending: Boolean(sessionResetInProgress) };
     }
   }) : null;
+  var coordinatedCompatibilitySession = runtimeScope.compatibilityOnly && isPokerNowPage &&
+    typeof chrome.runtime.sendMessage === 'function';
+  var compatibilityFinalizedBase = new Map();
+  var compatibilityDurableRevision = 0;
+  var compatibilityPendingCareer = new Map();
   var sessionWriterGateway = PokerSessionRuntime.createWriterGateway({
     scope: { hostname: location.hostname, roomId: pokerNowGameId, sessionKey: gameSessionKey, storageNamespace: storageNamespace },
     origin: { contentDocument: contentScriptInstanceId, controller: controllerOwnerToken, authenticated: false },
@@ -473,6 +481,7 @@
     state: function () { return { sessionId: historicalSessionId }; },
     ownsController: ownsRuntimeController,
     protocol: sessionProducerProtocolClient,
+    coordinate: coordinatedCompatibilitySession ? coordinateCompatibilitySession : null,
     set: function (update, callback) {
       return extensionStorageDispatch('storage-set', function (done) {
         if (typeof done === 'function') return chrome.storage.local.set(update, done);
@@ -601,6 +610,7 @@
   var careerDiagnostics = { accepted: 0, externalAccepted: 0, duplicates: 0, conflicts: 0, rejected: 0, recent: [] };
   var careerDataUiState = { info: null, summaryError: null, loading: false, busy: false, message: '', messageKind: 'none', activeFlow: null, importPreview: null, importCandidate: null, importRequestToken: 0, preview: null, backupCandidate: null, restoreRequestToken: 0, removalPreview: null, removalRequest: null, removalFlowActive: false, removalRequestToken: 0, fetchedAt: 0 };
   var playerNotesState = PokerPlayerNotesStore.normalize(null);
+  var playerNoteRevisions = null;
   // Detached presentation cache only. DB5 remains the assigned-name authority.
   var assignedNamesSnapshot = null, assignedNameRequestToken = 0, assignedNameEditorToken = 0;
   // Unshipped Person UI: private development copies must select explicit owners.
@@ -644,12 +654,16 @@
     return row && row.assignedName || '';
   }
   function assignedPlayerLabel(playerId, nativeName) { return assignedNameFor(playerId) || nativeName; }
+  function leaderboardPlayerLabel(stat) {
+    return stat.playerId == null || stat.playerId === '' ? stat.player : assignedPlayerLabel(stat.playerId, stat.player);
+  }
+
   function leaderboardPlayerHtml(stat) {
     // Resolve presentation after native roster/stat selection. Career responses
     // never carry or restore a saved label; no ID is inferred from a nickname.
     var hasId = stat.playerId !== null && stat.playerId !== undefined && stat.playerId !== '';
-    var label = hasId ? assignedPlayerLabel(stat.playerId, stat.player) : stat.player;
-    if (!hasId) return escapeHtml(label);
+    var label = leaderboardPlayerLabel(stat);
+    if (!hasId) return '<span class="pnhud-leaderboard-player" tabindex="0" title="' + escapeHtml(label) + '">' + escapeHtml(label) + '</span>';
     var identity = 'PokerNow: ' + stat.player + ' · ID ' + stat.playerId;
     return '<span class="pnhud-leaderboard-player" tabindex="0" title="' + escapeHtml(label + ' · ' + identity) + '" aria-label="' + escapeHtml(label + ' · ' + identity) + '">' + escapeHtml(label) + '</span>';
   }
@@ -761,6 +775,10 @@
   var authoritativePersistenceQueue = PokerStats.createSerializedPersistenceQueue(writeAuthoritativeStorageSnapshot, Object.assign({ initialRevision: 0, maxHistory: 50 },
     sessionProducerProtocolClient ? { admit: sessionProducerProtocolClient.prepareQueue, queued: sessionProducerProtocolClient.queued } : {
     captureSnapshot: captureCompatibilitySessionSnapshot,
+    separate: coordinatedCompatibilitySession ? function (older, newer) {
+      return Object.hasOwn(older, STORAGE_KEYS.sessionMeta) || Object.hasOwn(newer, STORAGE_KEYS.sessionMeta) ||
+        older.compatibilitySessionGeneration !== newer.compatibilitySessionGeneration;
+    } : null,
     dispatchSnapshot: function (snapshot) {
       // The compatibility writer only adds top-level keys. Chrome captures
       // the serialized values at set(), so the queue's detached values can
@@ -801,6 +819,7 @@
   var fullLogDisplaySourceAvailable = false;
   var previousGcSnapshot = null;
   var sourceSocketForSnapshot = new WeakMap();
+  var clientStateForSnapshot = new WeakMap();
   var legacyRejectedSourceHand = null;
   var legacySourceNeedsSnapshot = false;
   var legacySourceHasOrderedBaseline = false;
@@ -993,6 +1012,7 @@
   var seatHudCareerStatsByPlayer = new Map();
   // Presentation aggregates only; Career persistence, revisions and resolution remain backend-owned.
   var leaderboardCareerSignature = '';
+  var leaderboardSortBySource = { session: null, career: null };
   var leaderboardCareerSettledSnapshot = null;
   var leaderboardCareerFailedSignature = '';
   var leaderboardCareerRequestToken = 0;
@@ -1095,6 +1115,9 @@
   };
   var activeLeaderboardHudDrag = null;
   var leaderboardHudDragBehavior = null;
+  var panelSizes = { settingsPanelSize: null, leaderboardPanelSize: null };
+  var panelResizeBindings = new WeakSet();
+  var activePanelResize = null;
   var currentStatsScope = 'session';
   var tooltipStatsByPlayerKey = new Map();
   var statTooltipElement = null;
@@ -1480,27 +1503,23 @@
   }
 
   var panelOpacityControls = [
-    { key: 'seatHudBackgroundOpacity', input: 'pnhud-seat-opacity', label: 'Seat HUD', root: overlayRootId, token: '--pnhud-seat-background-opacity' },
+    { key: 'seatHudBackgroundOpacity', input: 'pnhud-seat-opacity', label: 'Seat HUD', root: overlayRootId, token: '--pnhud-seat-opacity' },
     { key: 'hudOpacity', input: 'pnhud-settings-opacity', label: 'Leaderboard', root: detailsRootId, token: '--pnhud-hud-opacity' },
-    { key: 'dashboardBackgroundOpacity', input: 'pnhud-dashboard-opacity', label: 'Player Dashboard', root: playerDashboardId, token: '--pnhud-dashboard-background-opacity' },
-    { key: 'settingsBackgroundOpacity', input: 'pnhud-settings-panel-opacity', label: 'Settings', root: settingsPanelId, token: '--pnhud-settings-background-opacity' }
+    { key: 'dashboardBackgroundOpacity', input: 'pnhud-dashboard-opacity', label: 'Player Dashboard', root: playerDashboardId, token: '--pnhud-dashboard-opacity' },
+    { key: 'settingsBackgroundOpacity', input: 'pnhud-settings-panel-opacity', label: 'Settings', root: settingsPanelId, token: '--pnhud-settings-opacity' }
   ];
 
   function applyPanelOpacity(control, value) {
     var root = document.getElementById(control.root);
     if (root) root.style.setProperty(control.token, String(value));
-    if (control.root === overlayRootId) {
-      var settingsRoot = document.getElementById(settingsPanelId);
-      if (settingsRoot) settingsRoot.style.setProperty(control.token, String(value));
-    }
   }
 
   function panelOpacityControlsHtml() {
     return panelOpacityControls.map(function (control) {
       var value = Math.round(hudUiPreferences[control.key] * 100);
-      return '<label class="pnhud-settings-field"><span>' + control.label + ' background opacity <output>' +
+      return '<label class="pnhud-settings-field"><span>' + control.label + ' opacity <output>' +
         value + '%</output></span><input class="' + control.input +
-        '" type="range" min="75" max="100" step="1" value="' + value + '"></label>';
+        '" type="range" min="' + PokerHudSettings.MIN_OPACITY_PERCENT + '" max="100" step="1" value="' + value + '"></label>';
     }).join('');
   }
 
@@ -1523,11 +1542,7 @@
     });
     var detailsRoot = document.getElementById(detailsRootId);
     if (detailsRoot) {
-      var preset = PokerHudSettings.SIZE_PRESETS.small;
-      var columnCount = effectiveLeaderboardStatIds().length;
-      var preferredWidth = Math.max(preset.minWidth, Math.min(preset.maxWidth, preset.baseWidth + preset.perStatWidth * columnCount));
-      detailsRoot.style.setProperty('--pnhud-hud-width', preferredWidth + 'px');
-      detailsRoot.dataset.pnhudLeaderboardStatCount = String(columnCount);
+      detailsRoot.dataset.pnhudLeaderboardStatCount = String(effectiveLeaderboardStatIds().length);
       detailsRoot.classList.remove('pnhud-size-small', 'pnhud-size-default', 'pnhud-size-large');
       detailsRoot.classList.add('pnhud-size-small');
     }
@@ -1585,7 +1600,7 @@
       if (currentPotOddsPresentationDecision()) scheduleHeroPotOddsRender('pot-odds offset preference changed: ' + String(source || 'preference'));
     }
     if (previousHudSize && previousHudSize !== hudUiPreferences.hudSize) {
-      requestAnimationFrame(function () { applyLeaderboardHudPosition('size-change-clamp', true); });
+      requestAnimationFrame(function () { applyLeaderboardHudPosition('size-change-clamp'); });
     }
     return normalized;
   }
@@ -1624,7 +1639,19 @@
       activeHand: handAccounting ? cloneJson(PokerHandFinalization.activeHand(handAccounting)) : null
     });
     var indexedCareerBackendAvailable = Boolean(globalThis.PokerCareerIndexedStore && chrome.runtime && typeof chrome.runtime.sendMessage === 'function');
-    chrome.storage.local.get(indexedCareerBackendAvailable ? keysToRead : null, restoreSaved);
+    if (coordinatedCompatibilitySession) {
+      sendCompatibilitySessionRequest({ purpose: 'initialize', schema: LIVE_SCHEMA_VERSION, meta: {
+        gameId: pokerNowGameId, sessionKey: gameSessionKey, historicalSessionId: PokerSessionRuntime.newHistoricalSessionId(),
+        url: location.href, updatedAt: Date.now()
+      } }, function (error) {
+        if (error) {
+          console.error('[HUD SESSION STORAGE] initialization failed', error);
+          setPipelineFailure('Session storage initialization failed', error);
+          return;
+        }
+        chrome.storage.local.get(keysToRead, restoreSaved);
+      });
+    } else chrome.storage.local.get(indexedCareerBackendAvailable ? keysToRead : null, restoreSaved);
     function restoreSaved(saved) {
       legacyLeaderboardRange = saved[STORAGE_KEYS.mode] === 'allTime' ? 'allTime' : 'session';
       if (!ownsRuntimeController()) return;
@@ -1633,6 +1660,10 @@
         ? { playerId: PokerPlayerNotesStore.stableId(savedDashboard.playerId), mode: validPersistedPlayerDashboardMode(savedDashboard.mode) } : null;
       careerStoreState = indexedCareerBackendAvailable ? null : PokerCareerContributionStore.createState(saved, { initializedAt: Date.now(), buildId: PNHUD_BUILD_ID });
       authoritativePersistenceQueue.observeRevision(saved[STORAGE_KEYS.liveRevision]);
+      if (coordinatedCompatibilitySession) {
+        compatibilityDurableRevision = saved[STORAGE_KEYS.liveRevision] || 0;
+        compatibilityFinalizedBase = PokerSessionRuntime.groupFinalized(saved[STORAGE_KEYS.live], saved[STORAGE_KEYS.finalizedHandIds]);
+      }
       pipelineHealth.storageRestorationCallbackCount += 1;
       updateHealthPanel();
       traceHandSource('storage-restoration-callback', { callbackCount: pipelineHealth.storageRestorationCallbackCount, savedLiveEventCount: Array.isArray(saved[STORAGE_KEYS.live]) ? saved[STORAGE_KEYS.live].length : 0, savedFinalizedHandIds: saved[STORAGE_KEYS.finalizedHandIds] || [], savedActiveHand: saved[STORAGE_KEYS.activeHand] || null });
@@ -1706,7 +1737,8 @@
       if (!saved[STORAGE_KEYS.leaderboardStatPreferences] || !sameLeaderboardPreference(saved[STORAGE_KEYS.leaderboardStatPreferences], normalizedLeaderboardPreference.preference)) {
         update[STORAGE_KEYS.leaderboardStatPreferences] = normalizedLeaderboardPreference.preference;
       }
-      var normalizedLeaderboardPosition = PokerLeaderboardHudPosition.normalize(saved[STORAGE_KEYS.leaderboardHudPosition]);
+      Object.keys(panelSizes).forEach(function (key) { panelSizes[key] = normalizePanelSize(saved[STORAGE_KEYS[key]]); });
+      var normalizedLeaderboardPosition = PokerLeaderboardHudPosition.normalize(saved[STORAGE_KEYS.leaderboardHudPosition], leaderboardViewport());
       leaderboardHudPosition = normalizedLeaderboardPosition.value;
       leaderboardHudPositionDiagnostics.storedPosition = cloneJson(saved[STORAGE_KEYS.leaderboardHudPosition] || null);
       leaderboardHudPositionDiagnostics.locked = leaderboardHudPosition.locked;
@@ -1722,6 +1754,7 @@
       }
       displayMode = normalizedHudUiPreference.displayMode;
       playerNotesState = PokerPlayerNotesStore.normalize(saved[STORAGE_KEYS.playerNotes]);
+      playerNoteRevisions = saved[STORAGE_KEYS.playerNoteRevisions];
       if (effectiveLegacyDisplayMode !== displayMode) update[STORAGE_KEYS.displayMode] = displayMode;
       liveEvents = Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.live) ? update[STORAGE_KEYS.live] : (saved[STORAGE_KEYS.live] || []);
       advanceFinalizedSessionRevision('storage hydration');
@@ -1734,8 +1767,7 @@
       overlayDraggingUnlocked = Boolean(Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.overlayDraggingUnlocked) ? update[STORAGE_KEYS.overlayDraggingUnlocked] : saved[STORAGE_KEYS.overlayDraggingUnlocked]);
       manualOverlayPositions = Object.assign({}, Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.manualOverlayPositions) ? update[STORAGE_KEYS.manualOverlayPositions] : saved[STORAGE_KEYS.manualOverlayPositions]);
       var diagnosticsLevel = Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.diagnosticsLevel) ? update[STORAGE_KEYS.diagnosticsLevel] : saved[STORAGE_KEYS.diagnosticsLevel];
-      PokerHudDiagnostics.setLevel(diagnosticsLevel);
-      window.postMessage({ source: 'pokernow-stats-hud-content', type: 'diagnostics-level', level: PokerHudDiagnostics.getLevel() }, location.origin);
+      PokerHudDiagnostics.setLevel(runtimeScope.compatibilityOnly && diagnosticsLevel === 'deep' ? 'basic' : diagnosticsLevel);
       pauseLifecycleCaptureEnabled = Boolean(
         Object.prototype.hasOwnProperty.call(update, STORAGE_KEYS.pauseLifecycleCaptureEnabled)
           ? update[STORAGE_KEYS.pauseLifecycleCaptureEnabled]
@@ -1853,7 +1885,13 @@
           });
         }
       }
-      if (Object.keys(update).length) sessionWriterGateway.submit({ purpose: 'storage-initialization-and-hydration', update: update }, function (storageError) {
+      if (coordinatedCompatibilitySession) {
+        var ancillary = Object.fromEntries(Object.entries(update).filter(function (entry) { return !PokerSessionRuntime.isSessionStorageKey(entry[0]); }));
+        if (Object.keys(ancillary).length) sessionWriterGateway.writeNonSession(ancillary, function (storageError) {
+          finishStorageRestore(storageError ? saved : Object.assign({}, saved, ancillary));
+        });
+        else finishStorageRestore(saved);
+      } else if (Object.keys(update).length) sessionWriterGateway.submit({ purpose: 'storage-initialization-and-hydration', update: update }, function (storageError) {
         if (!storageError) historicalSessionId = pendingHistoricalSessionId;
         finishStorageRestore(storageError ? saved : Object.assign({}, saved, update));
       });
@@ -1994,8 +2032,12 @@
         renderSettingsPanel();
         return true;
       },
-      startSourceDiagnostic: function (options) { return sourceFlightRecorder ? sourceFlightRecorder.start(options) : { available: false }; },
-      stopSourceDiagnostic: function () { return sourceFlightRecorder ? sourceFlightRecorder.stop() : { available: false }; },
+      startSourceDiagnostic: function (options) {
+        return sourceFlightRecorder && !globalThis.PokerSourceDiagnosticRetention ? sourceFlightRecorder.start(options) : { available: false };
+      },
+      stopSourceDiagnostic: function () {
+        return sourceFlightRecorder && !globalThis.PokerSourceDiagnosticRetention ? sourceFlightRecorder.stop() : { available: false };
+      },
       sourceDiagnostic: function () { return sourceFlightRecorder ? sourceFlightRecorder.export() : { available: false }; },
       exportSourceDiagnostic: exportSourceFlight,
       careerStats: function (playerId) { return careerIndexedService ? careerIndexedService.careerStats(playerId) : careerStoreState ? PokerCareerContributionStore.playerStats(careerStoreState, playerId) : null; },
@@ -2505,10 +2547,11 @@
     });
   }
 
-  function statTooltipTargetHtml(definition, displayedValue, playerKey, scope, tagName) {
-    tagName = tagName || 'span';
+  function statTooltipTargetHtml(definition, displayedValue, playerKey, scope, sortColumn) {
+    var tagName = sortColumn ? 'button' : 'span';
+    var sortAttributes = sortColumn ? ' type="button" data-leaderboard-sort="' + escapeHtml(sortColumn) + '"' : '';
     var playerAttribute = playerKey ? ' data-pnhud-player-key="' + escapeHtml(playerKey) + '"' : '';
-    return '<' + tagName + ' class="pnhud-stat-tooltip-target" tabindex="0" data-pnhud-interactive="true" data-pnhud-stat-id="' + escapeHtml(definition.id) + '"' +
+    return '<' + tagName + sortAttributes + ' class="pnhud-stat-tooltip-target" tabindex="0" data-pnhud-interactive="true" data-pnhud-stat-id="' + escapeHtml(definition.id) + '"' +
       playerAttribute + ' data-pnhud-scope="' + escapeHtml(scope || currentStatsScope) + '" data-pnhud-displayed-value="' + escapeHtml(displayedValue) + '">' +
       escapeHtml(displayedValue) + '</' + tagName + '>';
   }
@@ -3546,6 +3589,9 @@
     playerDashboardState.displayName = String(displayName || socketPlayerNames.get(canonicalId) || 'Tracked player');
     playerDashboardState.returnFocus = returnFocus || document.activeElement;
     playerDashboardState.note = PokerPlayerNotesStore.get(playerNotesState, canonicalId);
+    playerDashboardState.noteRevision = PokerPlayerNotesStore.revisionOf(playerNoteRevisions, canonicalId);
+    playerDashboardState.noteConflict = null;
+    playerDashboardState.noteAttempt = null;
     playerDashboardState.noteDraft = privateNotesWriterBound() && playerDashboardRetirementDrafts.has(canonicalId)
       ? playerDashboardRetirementDrafts.get(canonicalId) : playerDashboardState.note;
     playerDashboardState.noteStatus = playerDashboardState.noteDraft === playerDashboardState.note ? '' : 'Unsaved changes';
@@ -3792,6 +3838,8 @@
   function savePlayerDashboardNote() {
     var panel = ensurePlayerDashboard(); var input = panel.querySelector('.pnhud-dashboard-note');
     if (!input || !playerDashboardState.playerId) return;
+    if (typeof coordinatedCompatibilitySession !== 'undefined' && coordinatedCompatibilitySession)
+      return mutateCompatibilityPlayerNote(input.value, false);
     var next, playerId = playerDashboardState.playerId, draftAtDispatch = playerDashboardState.noteDraft;
     try {
       next = PokerPlayerNotesStore.set(playerNotesState, playerId, input.value);
@@ -3825,6 +3873,8 @@
 
   function clearPlayerDashboardNote() {
     if (!playerDashboardState.playerId || (!playerDashboardState.note && !playerDashboardState.noteDraft)) return;
+    if (typeof coordinatedCompatibilitySession !== 'undefined' && coordinatedCompatibilitySession)
+      return mutateCompatibilityPlayerNote('', true);
     var playerId = playerDashboardState.playerId, draftAtDispatch = playerDashboardState.noteDraft;
     var next = PokerPlayerNotesStore.clear(playerNotesState, playerId);
     reportPlayerDashboardDrafts();
@@ -3845,6 +3895,46 @@
       }
       renderPlayerDashboard('.pnhud-dashboard-note');
     });
+  }
+
+  function mutateCompatibilityPlayerNote(text, clearing) {
+    var state = playerDashboardState;
+    var playerId = state.playerId, draft = state.noteDraft, expectedRevision = state.noteRevision;
+    var attempt = {};
+    state.noteAttempt = attempt;
+    var request = { type: 'PNHUD_COMPATIBILITY_NOTE_WRITE_V1', playerId: playerId,
+      text: text.slice(0, PokerPlayerNotesStore.MAX_NOTE_LENGTH), expectedRevision: expectedRevision };
+    reportPlayerDashboardDrafts();
+    function complete(reply) {
+      if (!ownsRuntimeController() || state.playerId !== playerId || state.noteAttempt !== attempt) return;
+      if (!reply?.ok || !reply.value) {
+        state.noteStatus = reply?.code === 'PLAYER_NOTES_CAPACITY'
+          ? 'Note limit reached (500). Clear an existing note before adding another.'
+          : clearing ? 'Note could not be cleared.' : 'Note could not be saved.';
+      } else {
+        var result = reply.value;
+        var observedRevision = PokerPlayerNotesStore.revisionOf(playerNoteRevisions, playerId);
+        if (observedRevision > result.revision)
+          result = { accepted: false, revision: observedRevision, text: PokerPlayerNotesStore.get(playerNotesState, playerId) };
+        state.note = result.text;
+        state.noteRevision = result.revision;
+        state.noteConflict = result.accepted ? null : result.text;
+        if (!result.accepted) {
+          state.noteStatus = 'Note changed in another tab. Review the saved note before trying again.';
+        } else {
+          if (playerDashboardRetirementDrafts.get(playerId) === draft) playerDashboardRetirementDrafts.delete(playerId);
+          if (state.noteDraft === draft) {
+            state.noteDraft = result.text;
+            state.noteStatus = clearing ? 'Note cleared.' : 'Saved.';
+          } else state.noteStatus = 'Unsaved changes';
+        }
+        reportPlayerDashboardDrafts();
+      }
+      renderPlayerDashboard('.pnhud-dashboard-note');
+    }
+    try {
+      chrome.runtime.sendMessage(request, function (reply) { complete(chrome.runtime.lastError ? null : reply); });
+    } catch (_) { complete(null); }
   }
 
   function handlePlayerDashboardClick(event) {
@@ -3969,8 +4059,14 @@
       else { refreshPlayerDashboardSession(); renderPlayerDashboard('[data-dashboard-opponent="' + nextOpponent + '"]'); }
       return;
     }
-    if (event.target.closest('.pnhud-dashboard-save-note')) return savePlayerDashboardNote();
-    if (event.target.closest('.pnhud-dashboard-clear-note')) return clearPlayerDashboardNote();
+    if (event.target.closest('.pnhud-dashboard-save-note')) {
+      if (!coordinatedCompatibilitySession || event.isTrusted) return savePlayerDashboardNote();
+      return;
+    }
+    if (event.target.closest('.pnhud-dashboard-clear-note')) {
+      if (!coordinatedCompatibilitySession || event.isTrusted) return clearPlayerDashboardNote();
+      return;
+    }
   }
 
   function handlePlayerDashboardInput(event) {
@@ -4811,7 +4907,8 @@
         '<fieldset class="pnhud-seat-hud-source"><legend>Seat HUD Stats</legend><label><input type="radio" name="pnhud-seat-hud-stat-source" value="session"' + (currentSeatHudStatSource() === 'session' ? ' checked' : '') + '> This session</label><label><input type="radio" name="pnhud-seat-hud-stat-source" value="career"' + (currentSeatHudStatSource() === 'career' ? ' checked' : '') + '> Career history</label><p class="pnhud-settings-help">Independent of leaderboard tabs; profile chips use Session data.</p></fieldset>' +
         '</div><div class="pnhud-settings-group"><h3>Statistics and layout</h3>' +
         overlayStatCustomizerHtml() + '</div><div class="pnhud-settings-group"><h3>Player profiles</h3>' +
-        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-player-profiles"' + (hudUiPreferences.showPlayerProfiles ? ' checked' : '') + '> Show Player Profiles</label>' +
+        '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-player-profiles"' + (hudUiPreferences.showPlayerProfiles ? ' checked' : '') + '> Show Seat HUD profile badges and tooltips</label>' +
+        '<p class="pnhud-settings-help">Badges appear beside player names after at least 40 Session hands and only when the play style is clear and stable. Select or hover over a badge for details.</p>' +
         '</div><div class="pnhud-settings-group"><h3>Positioning and dragging</h3>' +
         '<div class="pnhud-settings-control-row"><span>Positions are ' + (overlayDraggingUnlocked ? 'unlocked' : 'locked') + '</span><button type="button" class="pnhud-unlock-overlays"' + (overlayDraggingUnlocked ? ' disabled' : '') + '>Unlock dragging</button><button type="button" class="pnhud-lock-overlays"' + (!overlayDraggingUnlocked ? ' disabled' : '') + '>Lock positions</button><button type="button" class="pnhud-reset-overlays">Reset all seat-overlay positions</button></div>' +
         '</div></section>';
@@ -4819,7 +4916,7 @@
     if (section === 'hud') {
       return '<section class="pnhud-settings-section" data-settings-content="hud"><h2>Leaderboard</h2><p>Choose columns and placement; switch Session / Career using the leaderboard tabs.</p><div class="pnhud-settings-group">' +
         leaderboardStatCustomizerHtml() + '</div>' +
-        '<div class="pnhud-settings-position-group"><h3>Leaderboard HUD position</h3><div class="pnhud-settings-control-row"><span>Position is ' + (leaderboardHudPosition.locked ? 'locked' : 'unlocked') + '</span><button type="button" class="pnhud-unlock-leaderboard"' + (!leaderboardHudPosition.locked ? ' disabled' : '') + '>Unlock dragging</button><button type="button" class="pnhud-lock-leaderboard"' + (leaderboardHudPosition.locked ? ' disabled' : '') + '>Lock position</button><button type="button" class="pnhud-reset-leaderboard-position">Reset Leaderboard position</button></div><p class="pnhud-settings-help">Drag the leaderboard using an empty part of its header while unlocked.</p></div>' +
+        '<div class="pnhud-settings-position-group"><h3>Leaderboard HUD position</h3><div class="pnhud-settings-control-row"><span>Position is ' + (leaderboardHudPosition.locked ? 'locked' : 'unlocked') + '</span><button type="button" class="pnhud-unlock-leaderboard"' + (!leaderboardHudPosition.locked ? ' disabled' : '') + '>Unlock dragging</button><button type="button" class="pnhud-lock-leaderboard"' + (leaderboardHudPosition.locked ? ' disabled' : '') + '>Lock position</button><button type="button" class="pnhud-reset-leaderboard-position">Reset Leaderboard position</button></div><p class="pnhud-settings-help">Drag the Leaderboard by its header while unlocked. Reset position to return to the right edge. Double-click the resize grip to restore automatic sizing and right-edge placement.</p></div>' +
         '<p class="pnhud-settings-help">Visibility is in General; Settings is always at the top-left.</p>' +
         '</section>';
     }
@@ -4846,7 +4943,7 @@
         '<fieldset><legend>Theme presets</legend><div class="pnhud-theme-grid">' + presets + '</div></fieldset>' +
         '<fieldset><legend>Outer color</legend><div class="pnhud-color-grid">' + palette(PokerHudSettings.OUTER_COLORS, 'data-accent-theme', 'color', outer) + '</div></fieldset>' +
         '<fieldset><legend>Inner background</legend><div class="pnhud-color-grid">' + palette(PokerHudSettings.PANEL_COLORS, 'data-panel-theme', 'panel', currentTheme.panel) + '</div></fieldset>' +
-        '<details class="pnhud-transparency"><summary>Transparency</summary>' + panelOpacityControlsHtml() + '</details></section>';
+        '<details class="pnhud-transparency" open><summary>Transparency</summary>' + panelOpacityControlsHtml() + '</details></section>';
     }
     if (section === 'players') return '<section class="pnhud-settings-section" data-settings-content="players"><h2>Players</h2>' +
       (globalThis.PokerNowRuntimeScope?.compatibilityPersonPolicy === 'manual-opaque-ledger-v1' ? '<div class="pnhud-settings-group"><h3>Linked accounts</h3><p>Group saved accounts after reviewing their exact IDs.</p><button type="button" data-compatibility-person-open="manage">Link player accounts</button></div>' : '') +
@@ -4872,10 +4969,11 @@
         '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-withheld"' + (showWithheldPlaceholders ? ' checked' : '') + '> Show withheld overlay placeholders</label>' +
         '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-anchor-boxes"' + (showOverlayBoxes ? ' checked' : '') + '> Deep debug: anchor boxes</label>' +
         '</div>' : '') +
+        (runtimeScope.compatibilityOnly ? (sourceDiagnosticLifecycle ? '<p class="pnhud-settings-help">Use the extension popup to allow, stop or export DEV diagnostics.</p>' : '') :
         '<label class="pnhud-settings-check"><input type="checkbox" class="pnhud-settings-pause-capture"' + (pauseLifecycleCaptureEnabled ? ' checked' : '') + '> Enable bounded Pause/Resume diagnostic capture</label>' +
         '<p class="pnhud-settings-help">Disabled by default. Mark a window, close the panel automatically, then trigger PokerNow by keyboard, button, menu, or touch. Captures are sanitized and never commit statistics or change hand lifecycle.</p>' +
         '<div class="pnhud-pause-capture-actions"><button type="button" class="pnhud-mark-next-pause"' + (pauseLifecycleCaptureEnabled ? '' : ' disabled') + '>Mark Pause Window</button><button type="button" class="pnhud-mark-next-resume"' + (pauseLifecycleCaptureEnabled ? '' : ' disabled') + '>Mark Resume Window</button><button type="button" class="pnhud-clear-pause-capture"' + (pauseLifecycleCaptureEnabled ? '' : ' disabled') + '>Clear Capture</button><button type="button" class="pnhud-export-pause-capture"' + (pauseLifecycleCaptureEnabled ? '' : ' disabled') + '>Export Pause Capture</button></div>' +
-        (armedMarker ? '<p class="pnhud-settings-help pnhud-pause-capture-armed">Active ' + escapeHtml(armedMarker === 'pause' ? 'Pause' : 'Resume') + ' capture window; no click is required.</p>' : '') +
+        (armedMarker ? '<p class="pnhud-settings-help pnhud-pause-capture-armed">Active ' + escapeHtml(armedMarker === 'pause' ? 'Pause' : 'Resume') + ' capture window; no click is required.</p>' : '')) +
         healthPanelHtml(hudUiPreferences.developerToolsVisible) + '<p class="pnhud-build-inline">Build ' + escapeHtml(PNHUD_BUILD_ID) + '</p></section>';
     }
     var version = chrome.runtime && chrome.runtime.getManifest ? chrome.runtime.getManifest().version : 'unknown-version';
@@ -4898,7 +4996,10 @@
     var appearanceChoices = '[data-theme-preset],[data-accent-theme],[data-panel-theme],.pnhud-transparency summary,.pnhud-transparency input';
     var appearanceFocus = preserveAppearance ? Array.from(previousMain.querySelectorAll(appearanceChoices)).indexOf(active) : -1;
     settingsPanel.dataset.pnhudRenderedSection = section;
-    settingsPanel.innerHTML = '<div class="pnhud-settings-window" role="document"><header><div><strong>PokerNow Stats HUD</strong><span>Settings</span></div><button type="button" class="pnhud-settings-close" aria-label="Close settings">\u00d7</button></header><div class="pnhud-settings-layout"><nav aria-label="Settings sections">' + settingsNavigationHtml() + '</nav><main tabindex="-1">' + settingsSectionHtml() + '</main></div></div>';
+    var restoreResizeFocus = active && settingsPanel.contains(active) && active.classList.contains('pnhud-panel-size-grip');
+    settingsPanel.innerHTML = '<div class="pnhud-settings-window" role="document"><header><div><strong>PokerNow Stats HUD</strong><span>Settings</span></div><button type="button" class="pnhud-settings-close" aria-label="Close settings">\u00d7</button></header><div class="pnhud-settings-layout"><nav aria-label="Settings sections">' + settingsNavigationHtml() + '</nav><main tabindex="-1">' + settingsSectionHtml() + '</main></div>' + panelResizeGripHtml('Settings') + '</div>';
+    bindPanelResize(settingsPanel, 'settingsPanelSize');
+    if (restoreResizeFocus && hudUiPreferences.settingsOpen) settingsPanel.querySelector('.pnhud-panel-size-grip')?.focus({ preventScroll: true });
     if (hudUiPreferences.settingsOpen && hudUiPreferences.selectedSettingsSection === 'players') {
       var wasOpen = trackedPlayersState.open;
       trackedPlayersState.open = true;
@@ -4909,7 +5010,7 @@
     if (hudUiPreferences.selectedSettingsSection === 'hud') bindLeaderboardStatCustomizer(settingsPanel);
     var main = settingsPanel.querySelector('main');
     if (main) {
-      if (transparencyOpen) main.querySelector('.pnhud-transparency').open = true;
+      if (preserveAppearance && typeof transparencyOpen === 'boolean') main.querySelector('.pnhud-transparency').open = transparencyOpen;
       if (appearanceFocus >= 0) main.querySelectorAll(appearanceChoices)[appearanceFocus]?.focus({ preventScroll: true });
       if (statFocus) {
         var items = main.querySelectorAll('[' + statFocus.attribute + ']');
@@ -5044,6 +5145,7 @@
   }
 
   function setSettingsOpen(open, source) {
+    if (!open && activePanelResize?.key === 'settingsPanelSize') finishPanelResize(false);
     open = Boolean(open);
     if (hudUiPreferences.settingsOpen === open) {
       settingsUiDiagnostics.duplicateListenerPreventions += 1;
@@ -5079,6 +5181,7 @@
   }
 
   function writeVisibilityState(nextSeatOverlaysEnabled, nextLeaderboardEnabled, source) {
+    if (!nextLeaderboardEnabled && activePanelResize?.key === 'leaderboardPanelSize') finishPanelResize(false);
     var nextPreferences = PokerHudSettings.merge(hudUiPreferences, {
       seatOverlaysEnabled: Boolean(nextSeatOverlaysEnabled),
       leaderboardEnabled: Boolean(nextLeaderboardEnabled)
@@ -5105,6 +5208,11 @@
     if (typeof window.confirm === 'function' && !window.confirm('Reset HUD interface settings? Poker statistics will be kept.')) return;
     updateDisplayedStatIds(PokerOverlayStats.DEFAULT_DISPLAYED_STAT_IDS.slice(), 'reset-defaults');
     applyLeaderboardStatPreference(PokerLeaderboardStats.DEFAULTS, 'reset-defaults');
+    finishPanelResize(false);
+    panelSizes.settingsPanelSize = null;
+    panelSizes.leaderboardPanelSize = null;
+    if (settingsPanel) paintPanelSize(settingsPanel, 'settingsPanelSize', null);
+    if (leaderboardHudElement()) paintPanelSize(leaderboardHudElement(), 'leaderboardPanelSize', null);
     leaderboardHudPosition = Object.assign({}, PokerLeaderboardHudPosition.DEFAULTS);
     leaderboardHudPositionDiagnostics.storedPosition = null;
     leaderboardHudPositionDiagnostics.locked = leaderboardHudPosition.locked;
@@ -5336,6 +5444,7 @@
     if (event.target.classList.contains('pnhud-settings-hud-size')) return updateHudUiPreferences({ hudSize: event.target.value }, 'appearance-size');
     if (event.target.classList.contains('pnhud-settings-developer-tools')) return updateHudUiPreferences({ developerToolsVisible: event.target.checked }, 'diagnostics-developer-tools');
     if (event.target.classList.contains('pnhud-settings-pause-capture')) {
+      if (runtimeScope.compatibilityOnly) return;
       var pauseCaptureUpdate = {};
       pauseCaptureUpdate[STORAGE_KEYS.pauseLifecycleCaptureEnabled] = event.target.checked;
       sessionWriterGateway.writeNonSession(pauseCaptureUpdate);
@@ -5507,6 +5616,118 @@
     ].join(',')));
   }
 
+  function normalizePanelSize(value) {
+    if (!value || !Number.isFinite(value.width) || !Number.isFinite(value.height) || value.width <= 0 || value.height <= 0) return null;
+    var size = { width: Math.round(value.width), height: Math.round(value.height) };
+    if (Number.isFinite(value.left)) size.left = value.left;
+    return size;
+  }
+
+  function panelResizeGripHtml(label) {
+    var reset = label === 'Leaderboard' ? 'restore automatic sizing and right-edge placement' : 'reset';
+    return '<button type="button" class="pnhud-panel-size-grip" aria-label="Resize ' + label +
+      ' (arrows to resize, Home to ' + reset + ')" title="Drag or use arrow keys to resize. Double-click or press Home to ' + reset + '."></button>';
+  }
+
+  function paintPanelSize(panel, key, size) {
+    panel.style.width = size ? size.width + 'px' : '';
+    panel.style.height = size ? size.height + 'px' : '';
+    panel.classList.toggle('pnhud-panel-size-manual', Boolean(size));
+    if (key === 'leaderboardPanelSize') applyLeaderboardHudPosition('panel-size', size);
+  }
+
+  function savePanelSize(panel, key, size) {
+    panelSizes[key] = size;
+    paintPanelSize(panel, key, size);
+    sessionWriterGateway.writeNonSession({ [STORAGE_KEYS[key]]: size });
+  }
+
+  function resizePanelFrom(rect, key, dx, dy) {
+    var settings = key === 'settingsPanelSize';
+    var maxWidth = Math.max(1, window.innerWidth - (settings ? 24 : 36));
+    var maxHeight = Math.max(1, window.innerHeight - (settings ? 64 : 20));
+    if (!settings) maxWidth = Math.min(maxWidth, Math.max(1, (document.documentElement.clientWidth || window.innerWidth) - rect.left - 8));
+    var size = {
+      width: Math.round(Math.min(maxWidth, Math.max(settings ? 310 : Math.min(rect.width, 170), rect.width + dx))),
+      height: Math.round(Math.min(maxHeight, Math.max(settings ? 230 : Math.min(rect.height, 150), rect.height + dy)))
+    };
+    if (!settings) size.left = rect.left;
+    return size;
+  }
+
+  function movePanelResize(event) {
+    var resize = activePanelResize;
+    if (!resize || event.pointerId !== resize.id) return;
+    if (!event.buttons || !resize.panel.getClientRects().length) return finishPanelResize(false);
+    var dx = event.clientX - resize.x, dy = event.clientY - resize.y;
+    if (!dx && !dy && !resize.size) return;
+    // Keep clicks on the grip until they turn into a resize gesture.
+    if (!resize.size) {
+      try { resize.panel.setPointerCapture?.(resize.id); } catch (_) {}
+    }
+    resize.size = resizePanelFrom(resize.rect, resize.key, dx, dy);
+    paintPanelSize(resize.panel, resize.key, resize.size);
+  }
+
+  function finishPanelResize(commit) {
+    var resize = activePanelResize;
+    if (!resize) return;
+    activePanelResize = null;
+    document.removeEventListener('pointermove', movePanelResize, true);
+    document.removeEventListener('pointerup', endPanelResize, true);
+    document.removeEventListener('pointercancel', endPanelResize, true);
+    window.removeEventListener('blur', cancelPanelResize);
+    window.removeEventListener('resize', cancelPanelResize);
+    if (resize.panel.hasPointerCapture?.(resize.id)) resize.panel.releasePointerCapture(resize.id);
+    if (commit && resize.size && (resize.size.width !== Math.round(resize.rect.width) || resize.size.height !== Math.round(resize.rect.height))) {
+      savePanelSize(resize.panel, resize.key, resize.size);
+    } else paintPanelSize(resize.panel, resize.key, panelSizes[resize.key]);
+  }
+
+  function cancelPanelResize() { finishPanelResize(false); }
+  function endPanelResize(event) {
+    if (event.pointerId === activePanelResize?.id) finishPanelResize(event.type === 'pointerup');
+  }
+
+  function bindPanelResize(panel, key) {
+    if (panelResizeBindings.has(panel)) return;
+    panelResizeBindings.add(panel);
+    paintPanelSize(panel, key, panelSizes[key]);
+    function grip(event) { return event.target.closest?.('.pnhud-panel-size-grip'); }
+    function resetGrip() {
+      if (key === 'leaderboardPanelSize') resetLeaderboardHudPosition('resize-grip-reset', panel);
+      else savePanelSize(panel, key, null);
+    }
+    panel.addEventListener('pointerdown', function (event) {
+      var button = grip(event);
+      if (!button || !ownsRuntimeController() || activePanelResize || event.button !== 0 || event.isPrimary === false) return;
+      event.preventDefault();
+      button.focus({ preventScroll: true });
+      closeStatTooltip('panel resize');
+      activePanelResize = { panel: panel, key: key, id: event.pointerId,
+        x: event.clientX, y: event.clientY, rect: panel.getBoundingClientRect() };
+      document.addEventListener('pointermove', movePanelResize, true);
+      document.addEventListener('pointerup', endPanelResize, true);
+      document.addEventListener('pointercancel', endPanelResize, true);
+      window.addEventListener('blur', cancelPanelResize);
+      window.addEventListener('resize', cancelPanelResize);
+    });
+    panel.addEventListener('lostpointercapture', endPanelResize);
+    panel.addEventListener('dblclick', function (event) {
+      if (grip(event) && ownsRuntimeController()) resetGrip();
+    });
+    panel.addEventListener('keydown', function (event) {
+      if (!grip(event) || !ownsRuntimeController()) return;
+      if (!['Home', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      if (event.key === 'Home') return resetGrip();
+      var step = event.shiftKey ? 40 : 10;
+      var dx = event.key === 'ArrowRight' ? step : event.key === 'ArrowLeft' ? -step : 0;
+      var dy = event.key === 'ArrowDown' ? step : event.key === 'ArrowUp' ? -step : 0;
+      savePanelSize(panel, key, resizePanelFrom(panel.getBoundingClientRect(), key, dx, dy));
+    });
+  }
+
   function leaderboardViewport() {
     return { width: window.innerWidth, height: window.innerHeight };
   }
@@ -5515,16 +5736,16 @@
     return document.getElementById(rootId);
   }
 
-  function persistLeaderboardHudPosition(source) {
+  function persistLeaderboardHudPosition(source, update) {
     leaderboardHudPositionDiagnostics.storedPosition = cloneJson(leaderboardHudPosition);
     leaderboardHudPositionDiagnostics.locked = leaderboardHudPosition.locked;
     leaderboardHudPositionDiagnostics.lastPositionChangeSource = source || 'unknown';
-    var update = {};
+    update = update || {};
     update[STORAGE_KEYS.leaderboardHudPosition] = cloneJson(leaderboardHudPosition);
     sessionWriterGateway.writeNonSession(update);
   }
 
-  function applyLeaderboardHudPosition(source, persistClamp) {
+  function applyLeaderboardHudPosition(source, previewSize) {
     var element = leaderboardHudElement();
     if (!element || !element.isConnected) return null;
     var rect = element.getBoundingClientRect();
@@ -5532,13 +5753,19 @@
     // on invented dimensions; the visible render will apply the saved intent.
     if (!(rect.width > 0 && rect.height > 0)) return null;
     var size = { width: rect.width, height: rect.height };
-    var requested = leaderboardHudPosition.x === null || leaderboardHudPosition.y === null
-      ? PokerLeaderboardHudPosition.defaultPosition(size, leaderboardViewport())
-      : { x: leaderboardHudPosition.x, y: leaderboardHudPosition.y };
-    var placement = PokerLeaderboardHudPosition.clamp(requested, size, leaderboardViewport());
-    element.style.left = placement.x + 'px';
+    var viewport = leaderboardViewport();
+    var defaultAnchored = leaderboardHudPosition.anchor === 'right';
+    var manualSize = previewSize === undefined ? panelSizes.leaderboardPanelSize : previewSize;
+    var manuallyPlaced = defaultAnchored && Number.isFinite(manualSize?.left);
+    element.dataset.pnhudRightAnchored = String(defaultAnchored && !manuallyPlaced);
+    var requested = activeLeaderboardHudDrag ? { x: activeLeaderboardHudDrag.currentX, y: activeLeaderboardHudDrag.currentY } :
+      manuallyPlaced ? { x: manualSize.left, y: PokerLeaderboardHudPosition.DEFAULT_TOP } :
+        defaultAnchored ? PokerLeaderboardHudPosition.defaultPosition(size, viewport) : { x: leaderboardHudPosition.x, y: leaderboardHudPosition.y };
+    var placement = PokerLeaderboardHudPosition.clamp(requested, size, viewport);
+    var useRightInset = defaultAnchored && !manuallyPlaced && !activeLeaderboardHudDrag;
+    element.style.left = useRightInset ? 'auto' : placement.x + 'px';
     element.style.top = placement.y + 'px';
-    element.style.right = 'auto';
+    element.style.right = useRightInset ? PokerLeaderboardHudPosition.DEFAULT_RIGHT + 'px' : 'auto';
     syncLeaderboardLauncherFocus(element);
     element.classList.toggle('pnhud-leaderboard-drag-unlocked', !leaderboardHudPosition.locked);
     element.classList.toggle('pnhud-leaderboard-dragging', Boolean(activeLeaderboardHudDrag));
@@ -5546,12 +5773,6 @@
     leaderboardHudPositionDiagnostics.locked = leaderboardHudPosition.locked;
     leaderboardHudPositionDiagnostics.viewportClamped = placement.clamped;
     leaderboardHudPositionDiagnostics.lastPositionChangeSource = source || leaderboardHudPositionDiagnostics.lastPositionChangeSource;
-    if (placement.clamped && leaderboardHudPosition.x !== null && leaderboardHudPosition.y !== null) {
-      var changed = leaderboardHudPosition.x !== placement.x || leaderboardHudPosition.y !== placement.y;
-      leaderboardHudPosition.x = placement.x;
-      leaderboardHudPosition.y = placement.y;
-      if (changed && persistClamp) persistLeaderboardHudPosition(source || 'viewport-clamp');
-    }
     return placement;
   }
 
@@ -5561,19 +5782,27 @@
     if (locked && activeLeaderboardHudDrag) finishLeaderboardHudDrag(null, false);
     leaderboardHudPosition.locked = locked;
     persistLeaderboardHudPosition(source || (locked ? 'settings-lock' : 'settings-unlock'));
-    applyLeaderboardHudPosition(source || 'lock-change', false);
+    applyLeaderboardHudPosition(source || 'lock-change');
     renderSettingsPanel();
     return true;
   }
 
-  function resetLeaderboardHudPosition(source) {
+  function resetLeaderboardHudPosition(source, resizePanel) {
     if (activeLeaderboardHudDrag) finishLeaderboardHudDrag(null, true);
-    // Null coordinates persist the canonical default, independent of visibility
-    // and panel size. Only a subsequent completed drag creates custom coordinates.
-    leaderboardHudPosition.x = null;
-    leaderboardHudPosition.y = null;
-    applyLeaderboardHudPosition(source || 'reset-position', false);
-    persistLeaderboardHudPosition(source || 'reset-position');
+    var update = {};
+    leaderboardHudPosition = Object.assign({}, PokerLeaderboardHudPosition.DEFAULTS, { locked: leaderboardHudPosition.locked });
+    if (resizePanel) {
+      panelSizes.leaderboardPanelSize = null;
+      update[STORAGE_KEYS.leaderboardPanelSize] = null;
+      paintPanelSize(resizePanel, 'leaderboardPanelSize', null);
+    } else {
+      var size = panelSizes.leaderboardPanelSize;
+      if (Number.isFinite(size?.left)) {
+        panelSizes.leaderboardPanelSize = update[STORAGE_KEYS.leaderboardPanelSize] = { width: size.width, height: size.height };
+      }
+      applyLeaderboardHudPosition(source || 'reset-position');
+    }
+    persistLeaderboardHudPosition(source || 'reset-position', update);
   }
 
   function moveLeaderboardHudDrag(event) {
@@ -5589,6 +5818,7 @@
     drag.currentX = placement.x;
     drag.currentY = placement.y;
     drag.moved = drag.moved || Math.abs(placement.x - drag.startX) >= 1 || Math.abs(placement.y - drag.startY) >= 1;
+    drag.element.style.right = 'auto';
     drag.element.style.left = placement.x + 'px';
     drag.element.style.top = placement.y + 'px';
     syncLeaderboardLauncherFocus(drag.element);
@@ -5612,9 +5842,11 @@
     if (!cancelled && drag.moved) {
       leaderboardHudPosition.x = drag.currentX;
       leaderboardHudPosition.y = drag.currentY;
+      leaderboardHudPosition.anchor = 'custom';
       persistLeaderboardHudPosition('pointer-drag');
+      applyLeaderboardHudPosition('pointer-drag');
     } else {
-      applyLeaderboardHudPosition(cancelled ? 'drag-cancelled' : 'drag-no-op', false);
+      applyLeaderboardHudPosition(cancelled ? 'drag-cancelled' : 'drag-no-op');
     }
   }
 
@@ -6115,6 +6347,19 @@
     if (extensionCleanedUp) return;
     var surfaces = visibleSeatHudSurfaces();
     applyPotOddsNativePanelOcclusion(surfaces);
+    if (tableWidgets) {
+      var nativeControls = Array.from(document.querySelectorAll('button, [role="button"]')).filter(function (control) {
+        var label = String(control.getAttribute('aria-label') || control.textContent || '').trim().replace(/\s+/g, ' ');
+        // The empty-seat tile is itself a Sit target. Its whole background
+        // belongs below widgets; standalone controls still get protected.
+        if (/^sit(?: down)?$/i.test(label) && control.closest('.table-player-seat')) return false;
+        return /^(?:(?:fold|check|call|bet|raise|all[ -]in)(?:\s+(?:to\s+)?[$€£]?\d[\d.,]*)?|sit(?: down)?|options)$/i.test(label) &&
+          !isExtensionOwnedUiElement(control) && isVisible(control);
+      });
+      tableWidgets.setProtectedRects(surfaces.filter(function (surface) { return surface.expanded || surface.blocking; })
+        .map(function (surface) { return surface.rect; })
+        .concat(nativeControls.map(function (control) { return control.getBoundingClientRect(); })));
+    }
     if (!seatOverlayController || !seatOverlayLayer) return;
     var panels = surfaces.filter(function (surface) { return surface.blocking; });
     var expandedSurfaces = surfaces.filter(function (surface) { return surface.expanded; }).slice(0, 8);
@@ -6136,8 +6381,8 @@
       extensionSettingsOpen: hudUiPreferences.settingsOpen === true,
       extensionLogOpen: seatHudLogPanelState.open,
       pokerNowGameSettingsOpen: reasons.indexOf('pokernow-game-settings') >= 0 || reasons.indexOf('pokernow-modal') >= 0,
-      seatHudLayer: 2147483643,
-      chatLayer: 'ordinary PokerNow UI below 2147483643',
+      seatHudLayer: 2147483642,
+      chatLayer: 'ordinary PokerNow UI below 2147483642',
       expandedPokerNowPanelDetected: Boolean(expandedPanel),
       expandedPanelType: expandedPanelType,
       expandedPanelRect: expandedPanelRect ? { left: Math.round(expandedPanelRect.left), top: Math.round(expandedPanelRect.top), width: Math.round(expandedPanelRect.width), height: Math.round(expandedPanelRect.height) } : null,
@@ -6160,7 +6405,7 @@
       if (previousDiagnostic) seatHudPositionDiagnostics.set(String(playerId), Object.assign({}, previousDiagnostic, {
         blockingPanelState: cloneJson(seatHudBlockingPanelState),
         suppressionReason: seatHudBlockingPanelState.blocked ? seatHudBlockingPanelState.reasons.slice() : [],
-        layerOwnership: { owner: 'body-level-extension-root', seatHudZIndex: 2147483643, chatLayer: 'below-seat-hud', ordinaryLogLauncherLayer: 'below-seat-hud', expandedPokerNowPanelZIndex: 2147483644, expandedPanelAboveSeatHud: expandedPanelAboveSeatHud, belowExtensionModals: true }
+        layerOwnership: { owner: 'body-level-extension-root', seatHudZIndex: 2147483642, chatLayer: 'below-seat-hud', ordinaryLogLauncherLayer: 'below-seat-hud', expandedPokerNowPanelZIndex: 2147483644, expandedPanelAboveSeatHud: expandedPanelAboveSeatHud, belowExtensionModals: true }
       }));
     });
     var signature = JSON.stringify({
@@ -7301,7 +7546,7 @@
         careerBatchState: { requestToken: seatHudCareerRequestToken, loadedSignature: seatHudCareerLoadedSignature, pendingSignature: seatHudCareerPendingSignature, loading: seatHudCareerQueryDiagnostics.loading },
         blockingPanelState: cloneJson(seatHudBlockingPanelState),
         suppressionReason: seatHudBlockingPanelState.blocked ? seatHudBlockingPanelState.reasons.slice() : [],
-        layerOwnership: { owner: 'body-level-extension-root', seatHudZIndex: 2147483643, chatLayer: 'below-seat-hud', ordinaryLogLauncherLayer: 'below-seat-hud', expandedPokerNowPanelZIndex: 2147483644, expandedPanelAboveSeatHud: Boolean(seatHudBlockingPanelState.expandedPanelAboveSeatHud), belowExtensionModals: true }
+        layerOwnership: { owner: 'body-level-extension-root', seatHudZIndex: 2147483642, chatLayer: 'below-seat-hud', ordinaryLogLauncherLayer: 'below-seat-hud', expandedPokerNowPanelZIndex: 2147483644, expandedPanelAboveSeatHud: Boolean(seatHudBlockingPanelState.expandedPanelAboveSeatHud), belowExtensionModals: true }
       }));
       console.log('[HUD SEAT OVERLAY] positioned', { playerId: entry.playerId, fullName: entry.name, domSeatIdentifier: entry.seatId, physicalSeat: entry.physicalSeat, identityAnchor: entry.anchorReference || null, visualAnchorSource: entry.visualAnchorSource || 'authoritative-seat-fallback', visualAnchor: entry.visualAnchorReference || null, placementKind: placement.kind, viewportClampApplied: Boolean(placement.viewportClampApplied), gripAccessible: Boolean(placement.gripAccessible), finalLeft: left, finalTop: top, placement: record.lastPlacement });
       if (previousPlacement && (previousPlacement.left !== left || previousPlacement.top !== top)) {
@@ -7775,7 +8020,7 @@
           decisionFingerprintChanged: fingerprintBeforeResize !== heroPotOddsDecisionFingerprint,
           semanticStateChanged: false, placementSucceeded: visibleAfterResize
         });
-        applyLeaderboardHudPosition('viewport-clamp', true);
+        applyLeaderboardHudPosition('viewport-clamp');
         closeStatTooltip('viewport changed');
         clearTimeout(windowLayoutSettlementTimer);
         windowLayoutSettlementTimer = setTimeout(function () {
@@ -8244,18 +8489,37 @@
       recordShowdownRenderedTotals('leaderboard', playerEntry ? playerEntry[0] : null, row.player, row);
     });
     var leaderboardDefinitions = PokerLeaderboardStats.definitions(effectiveLeaderboardStatIds());
-    var tableHeaderHtml = '<th>Player</th>' + leaderboardDefinitions.map(function (definition) {
-      return '<th>' + statTooltipTargetHtml(definition, PokerLeaderboardStats.tableLabel(definition), null, currentStatsScope) + '</th>';
+    var leaderboardSource = currentLeaderboardStatSource();
+    var sort = leaderboardSortBySource[leaderboardSource];
+    var activeElement = document.activeElement;
+    var focusedSortColumn = detailsOpen && activeElement && host.contains(activeElement) && activeElement.dataset?.leaderboardSort;
+    function sortHeader(column, button) {
+      var state = sort && sort.column === column ? ' aria-sort="' + sort.direction + '"' : '';
+      return '<th scope="col"' + state + '>' + button + '</th>';
+    }
+    var tableHeaderHtml = sortHeader('player', '<button type="button" data-leaderboard-sort="player">Player</button>') +
+      leaderboardDefinitions.map(function (definition) {
+        return sortHeader(definition.id, statTooltipTargetHtml(definition, PokerLeaderboardStats.tableLabel(definition), null, currentStatsScope, definition.id));
+      }).join('');
+    var columnHtml = '<col>' + leaderboardDefinitions.map(function (definition) {
+      return '<col data-leaderboard-column="' + escapeHtml(definition.id) + '">';
     }).join('');
-    var tableRowsHtml = rows.length ? rows.map(function (stat) {
+    var sortedRows = PokerLeaderboardStats.sortRows(rows, sort, leaderboardDefinitions, leaderboardPlayerLabel);
+    var tableRowsHtml = sortedRows.length ? sortedRows.map(function (stat) {
+      var playerCell = '<tr><td>' + leaderboardPlayerHtml(stat) + '</td>';
+      if (stat.careerPending || stat.careerUnavailable) {
+        var message = stat.careerPending ? 'Loading\u2026' : 'Unavailable';
+        var description = stat.careerPending ? 'Career statistics loading' : 'Career statistics unavailable';
+        var statusCell = leaderboardDefinitions.length ? '<td class="pnhud-career-pending" colspan="' +
+          leaderboardDefinitions.length + '" aria-label="' + description + '">' + message + '</td>' : '';
+        return playerCell + statusCell + '</tr>';
+      }
       var playerKey = registerTooltipPlayer(stat.playerId || null, stat.player, stat);
       var cells = leaderboardDefinitions.map(function (definition) {
-        if (stat.careerPending) return '<td class="pnhud-career-pending" aria-label="Career statistics loading">Loading\u2026</td>';
-        if (stat.careerUnavailable) return '<td class="pnhud-career-pending" aria-label="Career statistics unavailable">Unavailable</td>';
         var value = PokerLeaderboardStats.formatValue(definition, stat);
         return '<td>' + statTooltipTargetHtml(definition, value, playerKey, currentStatsScope) + '</td>';
       }).join('');
-      return '<tr><td>' + leaderboardPlayerHtml(stat) + '</td>' + cells + '</tr>';
+      return playerCell + cells + '</tr>';
     }).join('') : '<tr><td colspan="' + (leaderboardDefinitions.length + 1) + '" class="pnhud-empty">Waiting for live data\u2026</td></tr>';
     var runtimePresentation = hudRuntimePresentation(data.runtimeStatus);
     var dataLabel = data.realPage ? runtimePresentation.label : 'DEMO DATA';
@@ -8265,14 +8529,17 @@
     var restoreCloseFocus = detailsOpen && (focusLeaderboardClose ||
       Boolean(document.activeElement && host.contains(document.activeElement) && document.activeElement.classList.contains('pnhud-leaderboard-close')));
     focusLeaderboardClose = false;
+    var resizeFocused = detailsOpen && activeElement && host.contains(activeElement) && activeElement.classList.contains('pnhud-panel-size-grip');
     var coverageNotice = document.getElementById('pnhud-statistics-coverage-notice');
     host.innerHTML = '<div class="pnhud-header"><div class="pnhud-header-summary"><span class="pnhud-title">Leaderboard</span><span class="pnhud-status-area"><span class="pnhud-demo">' + dataLabel + '</span></span></div><button type="button" class="pnhud-leaderboard-close" aria-label="Hide Leaderboard">&#215;</button></div>' +
       '<div class="pnhud-tabs" aria-label="Leaderboard statistic source">' + ['session', 'career'].map(function (source) {
         return '<button data-leaderboard-source="' + source + '" aria-pressed="' + (currentLeaderboardStatSource() === source) + '" class="' + (currentLeaderboardStatSource() === source ? 'active' : '') + '">' + (source === 'career' ? 'Career' : 'Session') + '</button>';
       }).join('') + '</div>' +
-      '<div class="pnhud-table-scroll"><table><thead><tr>' + tableHeaderHtml + '</tr></thead><tbody>' + tableRowsHtml +
-      '</tbody></table></div><p class="pnhud-note"' + (data.realPage ? ' hidden' : '') + '>' + dataNote + '</p>';
+      '<div class="pnhud-table-scroll" role="region" aria-label="Leaderboard statistics" tabindex="0"><table><colgroup>' + columnHtml + '</colgroup><thead><tr>' + tableHeaderHtml + '</tr></thead><tbody>' + tableRowsHtml +
+      '</tbody></table></div><p class="pnhud-note"' + (data.realPage ? ' hidden' : '') + '>' + dataNote + '</p>' + panelResizeGripHtml('Leaderboard');
     if (coverageNotice) host.appendChild(coverageNotice);
+    bindPanelResize(host, 'leaderboardPanelSize');
+    if (resizeFocused) host.querySelector('.pnhud-panel-size-grip')?.focus({ preventScroll: true });
     updateLeaderboardEmptyText(host);
     var closeLeaderboard = host.querySelector('.pnhud-leaderboard-close');
     if (closeLeaderboard) closeLeaderboard.addEventListener('click', function () {
@@ -8287,8 +8554,26 @@
         updateLeaderboardSource(button.dataset.leaderboardSource);
       });
     });
+    host.querySelectorAll('[data-leaderboard-sort]').forEach(function (button) {
+      var column = button.dataset.leaderboardSort;
+      if (column === focusedSortColumn) button.focus({ preventScroll: true });
+      button.addEventListener('click', function () {
+        sort = leaderboardSortBySource[leaderboardSource] = PokerLeaderboardStats.nextSort(sort, column);
+        var activeHeader = host.querySelector('th[aria-sort]');
+        if (activeHeader) activeHeader.removeAttribute('aria-sort');
+        button.parentElement.setAttribute('aria-sort', sort.direction);
+        if (!sortedRows.length) return;
+        var body = host.querySelector('tbody');
+        var nodes = new Map(sortedRows.map(function (row, index) { return [row, body.rows[index]]; }));
+        sortedRows = PokerLeaderboardStats.sortRows(rows, sort, leaderboardDefinitions, leaderboardPlayerLabel);
+        sortedRows.forEach(function (row, index) {
+          var node = nodes.get(row);
+          if (body.rows[index] !== node) body.insertBefore(node, body.rows[index]);
+        });
+      });
+    });
     installLeaderboardHudDragBehavior(host);
-    applyLeaderboardHudPosition(hudUiPreferences.hudSize === 'default' ? 'HUD render' : 'size-change-clamp', true);
+    applyLeaderboardHudPosition(hudUiPreferences.hudSize === 'default' ? 'HUD render' : 'size-change-clamp');
     scheduleSeatOverlayReconcile('leaderboard render');
     logDisplayModeState('[HUD DISPLAY MODE] details visibility applied', displayMode, displayMode, saved[STORAGE_KEYS.displayMode]);
     firstRenderCompleted = true;
@@ -8656,11 +8941,9 @@
   }
 
   function setPauseDiagnosticCaptureEnabled(enabled, timestamp) {
-    pauseLifecycleCaptureEnabled = enabled === true;
+    pauseLifecycleCaptureEnabled = enabled === true && !runtimeScope.compatibilityOnly;
     PokerPauseLifecycleCapture.setEnabled(pauseLifecycleCaptureState, pauseLifecycleCaptureEnabled, timestamp || Date.now());
     PokerPauseDiagnosticCapture.setEnabled(pauseDiagnosticCaptureState, pauseLifecycleCaptureEnabled, timestamp || Date.now());
-    window.postMessage({ source: 'pokernow-stats-hud-content', type: 'pause-lifecycle-capture-mode', enabled: pauseLifecycleCaptureEnabled }, location.origin);
-    window.postMessage({ source: 'pokernow-stats-hud-content', type: 'pause-diagnostic-capture-mode', enabled: pauseLifecycleCaptureEnabled }, location.origin);
     if (pauseLifecycleCaptureEnabled && !pauseDiagnosticDomObserver && document.documentElement) {
       pauseDiagnosticDomObserver = new MutationObserver(handlePauseDiagnosticMutations);
       pauseDiagnosticDomObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
@@ -8677,7 +8960,6 @@
     pauseDiagnosticSnapshotTimers = [];
     PokerPauseDiagnosticCapture.clearCapture(pauseDiagnosticCaptureState, Date.now());
     updatePauseDiagnosticMarkerIndicator();
-    window.postMessage({ source: 'pokernow-stats-hud-content', type: 'pause-diagnostic-clear' }, location.origin);
     renderSettingsPanel();
   }
 
@@ -10103,6 +10385,8 @@
       }
       return cloneJson(event);
     });
+    if (coordinatedCompatibilitySession && Object.hasOwn(update, STORAGE_KEYS.live))
+      snapshot.compatibilityFinalizedBase = compatibilityFinalizedBase;
     return snapshot;
   }
   function writeAuthoritativeStorageSnapshot(update, revision, callback, queueEvidence) {
@@ -10110,6 +10394,12 @@
     Object.keys(careerPendingStorageUpdates).forEach(function (key) { update[key] = careerPendingStorageUpdates[key]; });
     update[STORAGE_KEYS.liveRevision] = revision;
     var request = { purpose: sessionSnapshotPurpose(update), update: update };
+    if (coordinatedCompatibilitySession) {
+      request.sessionId = update.compatibilitySessionGeneration;
+      delete update.compatibilitySessionGeneration;
+      request.finalizedBase = update.compatibilityFinalizedBase;
+      delete update.compatibilityFinalizedBase;
+    }
     if (sessionProducerProtocolClient && queueEvidence) request.queueAssociationId = queueEvidence.associationId;
     sessionWriterGateway.submit(request, function (storageError) {
       if (!storageError) {
@@ -10126,7 +10416,52 @@
     if (sessionProducerProtocolClient) return sessionProducerProtocolClient.enqueueAfterAdmission(update, callback, function (original, complete, evidence) {
       sessionProducerProtocolClient.noteQueued(); return authoritativePersistenceQueue.enqueue(original, complete, evidence);
     });
+    if (coordinatedCompatibilitySession && !Object.hasOwn(update, 'compatibilitySessionGeneration'))
+      update.compatibilitySessionGeneration = historicalSessionId;
     return authoritativePersistenceQueue.enqueue(update, callback);
+  }
+
+  function sendCompatibilitySessionRequest(request, callback) {
+    try {
+      requireExtensionContext('compatibility-session-storage');
+      chrome.runtime.sendMessage(Object.assign({ type: 'PNHUD_COMPATIBILITY_SESSION_WRITE_V1' }, request), function (reply) {
+        var lastError = chrome.runtime.lastError;
+        var error = lastError ? new Error(lastError.message) :
+          reply && reply.ok ? null : new Error(reply?.error || 'SESSION_WRITER_ACK_UNAVAILABLE');
+        if (error && isInvalidatedExtensionContext(error)) stopInvalidatedExtensionContext('compatibility-session-callback');
+        callback(error, reply?.value);
+      });
+    } catch (error) { callback(error); }
+  }
+
+  function coordinateCompatibilitySession(request, state, callback) {
+    var update = Object.assign({}, request.update);
+    var edits = [];
+    var careerRecords = [];
+    if (request.purpose === 'finalized-session-snapshot') {
+      var current = PokerSessionRuntime.groupFinalized(update[STORAGE_KEYS.live], update[STORAGE_KEYS.finalizedHandIds]);
+      edits = PokerSessionRuntime.finalizedEdits(request.finalizedBase, current);
+      for (var pending of compatibilityPendingCareer.values()) {
+        if (pending.sessionId === request.sessionId &&
+            [pending.record.authoritativeHandId].concat(pending.record.lifecycleHandIds).some(function (id) { return current.has(id); }))
+          careerRecords.push(pending.record);
+      }
+    }
+    delete update[STORAGE_KEYS.live];
+    delete update[STORAGE_KEYS.finalizedHandIds];
+    delete update[STORAGE_KEYS.liveRevision];
+    sendCompatibilitySessionRequest({ purpose: request.purpose, update: update, edits: edits, careerRecords: careerRecords,
+      sessionId: Object.hasOwn(request, 'sessionId') ? request.sessionId : state.sessionId }, function (error, result) {
+      if (!error && result) {
+        authoritativePersistenceQueue.observeRevision(result.revision);
+        careerRecords.forEach(function (record) {
+          if (compatibilityPendingCareer.get(record.fingerprint)?.record !== record) return;
+          compatibilityPendingCareer.delete(record.fingerprint);
+          enqueueIndexedCareerRecord(record, true, true);
+        });
+      }
+      if (typeof callback === 'function') callback(error);
+    });
   }
 
   function advanceFinalizedSessionRevision(reason, addedHandEvents) {
@@ -10269,6 +10604,7 @@
         var careerStats = !settledSnapshot || entry.playerId === null || entry.playerId === undefined ? null : settledSnapshot.statsByPlayer.get(String(entry.playerId));
         return Object.assign(PokerSeatOverlay.careerStatsToOverlayStats(careerStats || null), {
           playerId: entry.playerId, player: entry.playerName,
+          careerIdentityUnavailable: entry.playerId == null || entry.playerId === '',
           careerPending: !settledSnapshot && leaderboardCareerFailedSignature !== signature,
           careerUnavailable: !settledSnapshot && leaderboardCareerFailedSignature === signature
         });
@@ -10708,11 +11044,11 @@
     return recorded;
   }
 
-  function enqueueIndexedCareerRecord(careerRecord, allowRetiredController) {
+  function enqueueIndexedCareerRecord(careerRecord, allowRetiredController, durableOutbox) {
     var outboxKey = PokerCareerIndexedStore.outboxKey(careerRecord);
     var outboxUpdate = {}; outboxUpdate[outboxKey] = careerRecord;
-    var outboxAcknowledged = false, careerCommitAcknowledged = false, outboxCleanupAcknowledged = false;
-    var outboxPersistence = new Promise(function (resolve) {
+    var outboxAcknowledged = Boolean(durableOutbox), careerCommitAcknowledged = false, outboxCleanupAcknowledged = false;
+    var outboxPersistence = durableOutbox ? Promise.resolve(null) : new Promise(function (resolve) {
       // Resolve failures as values until the serialized consumer reaches this
       // obligation; an earlier pending append must not strand a rejected promise.
       try {
@@ -10808,6 +11144,10 @@
         if (careerRestoreAppendGate) {
           careerRestoreAppendGate.records.push(careerRecord);
           return { accepted: true, pendingRestoreOutcome: true, handKey: careerRecord.handKey };
+        }
+        if (coordinatedCompatibilitySession) {
+          compatibilityPendingCareer.set(careerRecord.fingerprint, { record: careerRecord, sessionId: historicalSessionId });
+          return { accepted: true, pendingSessionPublication: true, handKey: careerRecord.handKey };
         }
         return enqueueIndexedCareerRecord(careerRecord, false);
       }
@@ -11398,6 +11738,7 @@
     var resetSource = String(options.source || 'explicit Reset Session');
     var preserveAuthoritativePause = options.preserveAuthoritativePause === true && currentEffectivePauseState() === 'paused';
     var pendingHistoricalSessionId = PokerSessionRuntime.newHistoricalSessionId();
+    var previousHistoricalSessionId = historicalSessionId;
     historicalSessionId = null;
     sessionResetInProgress = true;
     rearmLifecycleBoundaryAcquisition();
@@ -11498,6 +11839,7 @@
     update[STORAGE_KEYS.hostControl] = preserveAuthoritativePause ? PokerHostControlTrace.persistentSnapshot(hostControlTraceState) : null;
     update[STORAGE_KEYS.manualOverlayPositions] = {};
     update[STORAGE_KEYS.sessionMeta] = { gameId: pokerNowGameId, sessionKey: gameSessionKey, historicalSessionId: pendingHistoricalSessionId, url: location.href, resetAt: Date.now(), updatedAt: Date.now() };
+    if (coordinatedCompatibilitySession) update.compatibilitySessionGeneration = previousHistoricalSessionId;
     queueAuthoritativeStorageSnapshot(update, function (storageError) {
       if (!ownsRuntimeController()) {
         sessionResetInProgress = false;
@@ -11511,6 +11853,13 @@
           renderPlayerDashboard();
         }
         PokerSessionRuntime.observePersistedRevision(sessionPersistencePlanner, finalizedSessionRevision);
+      } else if (coordinatedCompatibilitySession && historicalSessionId === null) {
+        historicalSessionId = previousHistoricalSessionId;
+        liveEvents = Array.from(compatibilityFinalizedBase.values()).flat();
+        handAccounting.finalizedEvents = liveEvents;
+        handAccounting.finalizedHandIds = new Set(compatibilityFinalizedBase.keys());
+        updateHandAccountingHealth();
+        advanceFinalizedSessionRevision('failed Session reset restored durable history');
       }
       sessionResetInProgress = false;
       console.log('[HUD] session reset', { gameId: pokerNowGameId, storageNamespace: storageNamespace });
@@ -13328,25 +13677,37 @@
     });
   }
 
-  // Legacy action inference retains explicit wager deletions. A full client
-  // snapshot at the same clock can omit exactly those cleared wager entries.
-  function sameSourceReplacement(previous, replacement) {
-    function equal(left, right, level) {
+  function mergeClientSourceState(previous, patch) {
+    if (!previous || !patch || typeof previous !== 'object' || typeof patch !== 'object' ||
+        Array.isArray(previous) || Array.isArray(patch)) return patch;
+    var merged = Object.assign(Object.create(null), previous);
+    Object.keys(patch).forEach(function (key) {
+      if (patch[key] === '<D>') delete merged[key];
+      else merged[key] = mergeClientSourceState(Object.hasOwn(previous, key) ? previous[key] : undefined, patch[key]);
+    });
+    return merged;
+  }
+
+  // Keep the action-inference snapshot intact. Compare against the source's
+  // recursively merged view to distinguish deleted keys from sparse fields.
+  function sameSourceReplacement(previous, client, replacement) {
+    function equal(left, canonical, right, root) {
       if (left === right) return true;
       if (!left || !right || typeof left !== 'object' || typeof right !== 'object' ||
           Array.isArray(left) !== Array.isArray(right)) return false;
       var keys = Object.keys(left).filter(function (key) {
-        if (level === 'root' && key === 'r') return false;
-        return level !== 'wagers' || left[key] !== '<D>' || Object.prototype.hasOwnProperty.call(right, key);
+        if (root && key === 'r') return false;
+        return !canonical || Object.hasOwn(canonical, key) ||
+          left[key] !== '<D>' || Object.hasOwn(right, key);
       });
-      var otherKeys = Object.keys(right).filter(function (key) { return level !== 'root' || key !== 'r'; });
+      var otherKeys = Object.keys(right).filter(function (key) { return !root || key !== 'r'; });
       return keys.length === otherKeys.length && keys.every(function (key) {
-        return Object.prototype.hasOwnProperty.call(right, key) &&
-          equal(left[key], right[key], level === 'root' && key === 'tB' && !Array.isArray(left[key]) ? 'wagers' : null);
+        return Object.hasOwn(right, key) &&
+          equal(left[key], canonical && Object.hasOwn(canonical, key) ? canonical[key] : undefined, right[key], false);
       });
     }
-    return previous && Number.isSafeInteger(previous.now) && previous.now === replacement.now &&
-      equal(previous, replacement, 'root');
+    return previous && client && Number.isSafeInteger(previous.now) && previous.now === replacement.now &&
+      equal(previous, client, replacement, true);
   }
 
   function processGcSnapshot(payload, contributionMetadata) {
@@ -13381,6 +13742,10 @@
         sourceSocketForSnapshot.get(previousSnapshot) === sourceSocket && previousSnapshot.now === incomingPatch.pre)) {
       sourceSocketForSnapshot.set(currentSnapshot, sourceSocket);
       sourceSocketForSnapshot.set(incomingPatch, sourceSocket);
+      var clientBaseline = qualifiedBaseline ? incomingPatch :
+        mergeClientSourceState(clientStateForSnapshot.get(previousSnapshot), incomingPatch);
+      clientStateForSnapshot.set(currentSnapshot, clientBaseline);
+      clientStateForSnapshot.set(incomingPatch, clientBaseline);
     }
     var diagnosticActive = sourceFlightRecorder && sourceFlightRecorder.active();
     var identityFailures = diagnosticActive ? [] : null;
@@ -13445,8 +13810,10 @@
       }, openingFacts));
     }
     if (sourceReplacement && qualifiedBaseline && !legacySourceNeedsSnapshot &&
+        sourceSocket && sourceSocketForSnapshot.get(previousSnapshot) === sourceSocket &&
         !hudRuntimeStatusState.transportDisconnected && matchesHudStatusSocket(currentSocketFrameContext) &&
-        sameSourceReplacement(previousSnapshot, incomingPatch)) {
+        sameSourceReplacement(previousSnapshot, clientStateForSnapshot.get(previousSnapshot), incomingPatch)) {
+      clientStateForSnapshot.set(previousSnapshot, incomingPatch);
       recordSourceFlight('decision', { hand: incomingPatch.hI, outcome: 'preserved', reason: 'identical-replacement' });
       if (matchesHudStatusSocket(currentSocketFrameContext)) reconcileHudRuntimeStatus({ sourceTransportObserved: true });
       return { events: [], unchanged: true };
@@ -16859,6 +17226,7 @@
     window.removeEventListener('hashchange', handleRuntimeLocationChange);
     window.removeEventListener('pagehide', handlePageHide);
     document.removeEventListener('pokernow-hud-location-change', handleRuntimeLocationChange);
+    finishPanelResize(false);
     if (settingsKeydownListener) document.removeEventListener('keydown', settingsKeydownListener, true);
     document.removeEventListener('keydown', capturePauseDiagnosticKeyEvent, true);
     document.removeEventListener('keyup', capturePauseDiagnosticKeyEvent, true);
@@ -17000,6 +17368,7 @@
             if (!ownsRuntimeController()) return callback(new Error('Table controller unavailable'));
             var update = {}; update[STORAGE_KEYS.tableWidgets] = value; sessionWriterGateway.writeNonSession(update, callback);
           },
+          clipNativeControls: applySeatHudExpandedPanelOcclusion,
           onChange: refreshWidgetSettings
         });
         refreshHud();
@@ -17081,15 +17450,18 @@
       logDisplayModeState('[HUD DISPLAY MODE] legacy command normalized', previousLegacyDisplayMode, displayMode, changes[STORAGE_KEYS.displayMode].newValue);
     }
     if (changes[STORAGE_KEYS.diagnosticsLevel]) {
-      PokerHudDiagnostics.setLevel(changes[STORAGE_KEYS.diagnosticsLevel].newValue);
-      window.postMessage({ source: 'pokernow-stats-hud-content', type: 'diagnostics-level', level: PokerHudDiagnostics.getLevel() }, location.origin);
+      var level = changes[STORAGE_KEYS.diagnosticsLevel].newValue;
+      PokerHudDiagnostics.setLevel(runtimeScope.compatibilityOnly && level === 'deep' ? 'basic' : level);
       if (fullLogDiagnosticsEnabled()) startFullLogDiagnostics();
       else stopFullLogDiagnostics();
     }
-    if (changes[STORAGE_KEYS.playerNotes]) {
-      playerNotesState = PokerPlayerNotesStore.normalize(changes[STORAGE_KEYS.playerNotes].newValue);
+    if (changes[STORAGE_KEYS.playerNotes] || changes[STORAGE_KEYS.playerNoteRevisions]) {
+      if (changes[STORAGE_KEYS.playerNotes]) playerNotesState = PokerPlayerNotesStore.normalize(changes[STORAGE_KEYS.playerNotes].newValue);
+      if (changes[STORAGE_KEYS.playerNoteRevisions]) playerNoteRevisions = changes[STORAGE_KEYS.playerNoteRevisions].newValue;
       if (playerDashboardState.open && playerDashboardState.playerId && playerDashboardState.noteDraft === playerDashboardState.note) {
         playerDashboardState.note = PokerPlayerNotesStore.get(playerNotesState, playerDashboardState.playerId);
+        playerDashboardState.noteRevision = PokerPlayerNotesStore.revisionOf(playerNoteRevisions, playerDashboardState.playerId);
+        playerDashboardState.noteConflict = null;
         playerDashboardState.noteDraft = playerDashboardState.note;
         renderPlayerDashboard();
       }
@@ -17130,19 +17502,28 @@
       if (leaderboardPreferenceChanged) applyLeaderboardStatPreference(changes[STORAGE_KEYS.leaderboardStatPreferences].newValue, 'storage-change');
       if (leaderboardPreferenceChanged) settingsPresentationChanged = true;
     }
+    Object.keys(panelSizes).forEach(function (key) {
+      if (!changes[STORAGE_KEYS[key]]) return;
+      if (activePanelResize?.key === key) finishPanelResize(false);
+      panelSizes[key] = normalizePanelSize(changes[STORAGE_KEYS[key]].newValue);
+      var panel = document.getElementById(key === 'settingsPanelSize' ? settingsPanelId : rootId);
+      if (panel) paintPanelSize(panel, key, panelSizes[key]);
+    });
     if (changes[STORAGE_KEYS.leaderboardHudPosition]) {
-      var incomingHudPosition = PokerLeaderboardHudPosition.normalize(changes[STORAGE_KEYS.leaderboardHudPosition].newValue).value;
+      var incomingHudPosition = PokerLeaderboardHudPosition.normalize(changes[STORAGE_KEYS.leaderboardHudPosition].newValue, leaderboardViewport()).value;
       if (!PokerLeaderboardHudPosition.equal(leaderboardHudPosition, incomingHudPosition)) {
         if (incomingHudPosition.locked && activeLeaderboardHudDrag) finishLeaderboardHudDrag(null, false);
         leaderboardHudPosition = incomingHudPosition;
         leaderboardHudPositionDiagnostics.storedPosition = cloneJson(changes[STORAGE_KEYS.leaderboardHudPosition].newValue || null);
         leaderboardHudPositionDiagnostics.lastPositionChangeSource = 'storage-change';
-        applyLeaderboardHudPosition('storage-change', false);
+        applyLeaderboardHudPosition('storage-change');
         settingsPresentationChanged = true;
       }
     }
     if (sessionPreAcceptanceSelected() && changes[STORAGE_KEYS.live]) refuseSessionAcceptance('EXTERNAL_SESSION_HYDRATION_SUSPENDED');
-    if (!sessionPreAcceptanceSelected() && changes[STORAGE_KEYS.live]) {
+    if (coordinatedCompatibilitySession && (changes[STORAGE_KEYS.live] || changes[STORAGE_KEYS.sessionMeta])) {
+      acceptedLiveStorageChange = receiveCompatibilitySessionChange(changes);
+    } else if (!sessionPreAcceptanceSelected() && changes[STORAGE_KEYS.live]) {
       var incomingLiveEvents = changes[STORAGE_KEYS.live].newValue || [];
       var incomingRevision = changes[STORAGE_KEYS.liveRevision] ? Number(changes[STORAGE_KEYS.liveRevision].newValue) : null;
       var latestRevision = authoritativePersistenceQueue.inspect().latestRevision;
@@ -17178,6 +17559,66 @@
     }
     if (settingsPresentationChanged) renderSettingsPanel();
     if (changes[STORAGE_KEYS.mode] || changes[STORAGE_KEYS.session] || changes[STORAGE_KEYS.allTime] || acceptedLiveStorageChange || changes[STORAGE_KEYS.displayMode] || changes[STORAGE_KEYS.showOverlayBoxes] || changes[STORAGE_KEYS.debugSeatIdentity] || changes[STORAGE_KEYS.showWithheldPlaceholders] || changes[STORAGE_KEYS.overlayDraggingUnlocked] || overlayPreferenceChanged || leaderboardPreferenceChanged || hudUiPreferenceChanged) refreshHud();
+  }
+  function receiveCompatibilitySessionChange(changes) {
+    if (!handAccounting) return false;
+    var revision = changes[STORAGE_KEYS.liveRevision]?.newValue;
+    if (!Number.isSafeInteger(revision) || revision <= compatibilityDurableRevision) return false;
+    var nextSessionId = PokerSessionRuntime.restoreHistoricalSessionId(changes[STORAGE_KEYS.sessionMeta]?.newValue,
+      pokerNowGameId, gameSessionKey);
+    var reset = nextSessionId && nextSessionId !== historicalSessionId;
+    var events = changes[STORAGE_KEYS.live]?.newValue || [];
+    var ids = changes[STORAGE_KEYS.finalizedHandIds]?.newValue ??
+      (reset ? [] : Array.from(compatibilityFinalizedBase.keys()));
+    var remote = PokerSessionRuntime.groupFinalized(events, ids);
+    var merged = remote;
+    var local = PokerSessionRuntime.groupFinalized(liveEvents, Array.from(handAccounting.finalizedHandIds));
+    if (reset) {
+      for (var entry of compatibilityPendingCareer) {
+        if (entry[1].sessionId !== nextSessionId) compatibilityPendingCareer.delete(entry[0]);
+      }
+      historicalSessionId = nextSessionId;
+      var active = PokerHandFinalization.activeHand(handAccounting);
+      if (active) {
+        legacyRejectedSourceHand = PokerInterruptedHandRecovery.retainedFingerprint(active).explicitHandId || active.handId;
+        PokerSemanticHandLedger.discard(semanticLedgerState, active.handId, { reason: 'external Session reset' });
+        PokerHandFinalization.discardHand(handAccounting, active.handId, 'external Session reset');
+      }
+      capturedFingerprints.clear();
+      capturedEventSemantics.clear();
+      socketHandSignatures.clear();
+      resetLiveActionTracker(true);
+    } else {
+      var localEdits = PokerSessionRuntime.finalizedEdits(compatibilityFinalizedBase, local);
+      for (var edit of localEdits) {
+        try { merged = PokerSessionRuntime.rebaseFinalizedEdits(merged, [edit]); }
+        catch (error) { console.warn('[HUD SESSION STORAGE] retained durable hand after conflicting update', edit.id, error); }
+      }
+    }
+    compatibilityDurableRevision = revision;
+    compatibilityFinalizedBase = remote;
+    authoritativePersistenceQueue.observeRevision(revision);
+    // Own successful writes usually publish the Session already displayed in
+    // this document. Keep its existing derived caches and render state.
+    if (!reset && !PokerSessionRuntime.finalizedEdits(local, merged).length) {
+      if (merged === remote) {
+        compatibilityFinalizedBase = local;
+        PokerSessionRuntime.observePersistedRevision(sessionPersistencePlanner, finalizedSessionRevision);
+      }
+      return false;
+    }
+    liveEvents = Array.from(merged.values()).flat();
+    handAccounting.finalizedEvents = liveEvents;
+    handAccounting.finalizedHandIds = new Set(merged.keys());
+    updateHandAccountingHealth();
+    advanceFinalizedSessionRevision('accepted coordinated Session storage change');
+    if (merged === remote) PokerSessionRuntime.observePersistedRevision(sessionPersistencePlanner, finalizedSessionRevision);
+    refreshShadowProfiles('authoritative-live-events-storage-change', liveEvents);
+    if (playerDashboardState.open) {
+      refreshPlayerDashboardSession();
+      if (playerDashboardState.mode === 'session') renderPlayerDashboard();
+    }
+    return true;
   }
   function sessionGameplayDiagnosticScope() {
     // Ordinary V1.5 has no native epoch. Never invent one for a capture.

@@ -33,6 +33,183 @@
   function requireNonSessionKeys(keys) {
     if (keys.some(isSessionStorageKey)) throw new Error('SESSION_WRITER_GATEWAY_REQUIRED');
   }
+
+  function groupFinalized(events, finalizedIds) {
+    var groups = new Map();
+    for (var event of events || []) {
+      var id = String(event.handId);
+      if (!groups.has(id)) groups.set(id, []);
+      groups.get(id).push(event);
+    }
+    for (var finalizedId of finalizedIds || []) {
+      var key = String(finalizedId);
+      if (!groups.has(key)) groups.set(key, []);
+    }
+    return groups;
+  }
+
+  function sameStoredValue(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object' ||
+        Array.isArray(left) !== Array.isArray(right)) return false;
+    var keys = Object.keys(left);
+    return keys.length === Object.keys(right).length && keys.every(function (key) {
+      return Object.hasOwn(right, key) && sameStoredValue(left[key], right[key]);
+    });
+  }
+
+  function sameFinalizedEvents(left, right, ignoreReceiptTime) {
+    return left === right || Boolean(left && right && left.length === right.length &&
+      left.every(function (event, i) {
+        if (!ignoreReceiptTime) return sameStoredValue(event, right[i]);
+        return sameStoredValue(Object.assign({}, event, { timestamp: null }),
+          Object.assign({}, right[i], { timestamp: null }));
+      }));
+  }
+
+  function finalizedEdits(base, current) {
+    var edits = [];
+    current.forEach(function (after, id) {
+      var before = base.get(id) ?? null;
+      if (!sameFinalizedEvents(before, after)) edits.push({ id: id, before: before, after: after });
+    });
+    base.forEach(function (before, id) {
+      if (!current.has(id)) edits.push({ id: id, before: before, after: null });
+    });
+    return edits;
+  }
+
+  function rebaseFinalizedEdits(base, edits) {
+    var groups = base;
+    for (var edit of edits) {
+      var current = groups.get(edit.id) ?? null;
+      if (sameFinalizedEvents(current, edit.after)) continue;
+      // Independent observations can attach different local receipt times to
+      // the same finalized contribution. Keep the first durable representation.
+      if (edit.before === null && sameFinalizedEvents(current, edit.after, true)) continue;
+      if (!sameFinalizedEvents(current, edit.before)) throw new Error('SESSION_FINALIZED_HAND_CONFLICT');
+      if (groups === base) groups = new Map(base);
+      if (edit.after === null) groups.delete(edit.id);
+      else groups.set(edit.id, edit.after);
+    }
+    return groups;
+  }
+
+  // One worker serializes every mutation to a room. Every task reads durable
+  // state inside the queue, so restarting the worker has no recovery cache.
+  function createRoomWriter(storage, outboxKey) {
+    var rooms = new Map();
+    var latestFinalized = null;
+    function submit(scope, request) {
+      var pending = (rooms.get(scope.namespace) || Promise.resolve()).catch(function () {}).then(async function () {
+        var keys = Object.fromEntries(['live','revision','fingerprints','schema','players','signatures','active','ids','host','meta']
+          .map(function (name, index) { return [name, SESSION_STORAGE_PREFIXES[index] + scope.namespace]; }));
+        var intent = request.purpose;
+        if (intent === 'initialize') return initialize(keys, scope, request);
+        if (!['session-reset','finalized-session-snapshot','session-recovery-checkpoint','player-mappings','host-control','hand-signatures'].includes(intent))
+          throw new Error('SESSION_INVALID_WRITE_PURPOSE');
+        var update = Object.assign({}, request.update);
+        var scopedKeys = Object.values(keys);
+        if (Object.keys(update).some(function (key) {
+          return !scopedKeys.includes(key) && !(intent === 'session-reset' && key === 'pokerNowHudManualOverlayPositions:game:' + encodeURIComponent(scope.gameId));
+        }) || Object.hasOwn(update, keys.live) || Object.hasOwn(update, keys.ids) || Object.hasOwn(update, keys.revision) ||
+            Object.hasOwn(update, keys.schema)) throw new Error('SESSION_INVALID_ROOM_WRITE');
+        var readKeys = [keys.revision, keys.meta, keys.active];
+        var needsFinalized = request.edits?.length || request.careerRecords?.length;
+        if (Object.hasOwn(update, keys.fingerprints)) readKeys.push(keys.fingerprints);
+        if (Object.hasOwn(update, keys.signatures)) readKeys.push(keys.signatures);
+        var saved = await storage.get(readKeys);
+        var meta = saved[keys.meta];
+        var currentId = restoreHistoricalSessionId(meta, scope.gameId, scope.sessionKey);
+        if (!currentId || currentId !== request.sessionId) {
+          if (intent === 'session-reset' && currentId && currentId === update[keys.meta]?.historicalSessionId)
+            return { revision: saved[keys.revision] };
+          throw new Error('SESSION_GENERATION_CHANGED');
+        }
+        if (intent === 'session-reset') {
+          if (!restoreHistoricalSessionId(update[keys.meta], scope.gameId, scope.sessionKey))
+            throw new Error('SESSION_INVALID_RESET');
+          update[keys.live] = [];
+          update[keys.ids] = [];
+        } else {
+          if (Object.hasOwn(update, keys.meta)) throw new Error('SESSION_INVALID_GENERATION_WRITE');
+          if (needsFinalized) {
+            var edits = request.edits || [];
+            var cached = latestFinalized && latestFinalized.namespace === scope.namespace && latestFinalized.sessionId === currentId;
+            var groups = cached ? latestFinalized.groups : null;
+            if (!groups) {
+              var finalized = await storage.get([keys.live, keys.ids]);
+              groups = groupFinalized(finalized[keys.live], finalized[keys.ids]);
+            }
+            var merged = rebaseFinalizedEdits(groups, edits);
+            if (merged !== groups) {
+              update[keys.live] = Array.from(merged.values()).flat();
+              update[keys.ids] = Array.from(merged.keys());
+            }
+            for (var record of request.careerRecords || []) {
+              if (record.namespace?.host !== scope.host || record.namespace?.gameId !== scope.gameId ||
+                  record.session?.sessionId !== currentId ||
+                  ![record.authoritativeHandId].concat(record.lifecycleHandIds || []).some(function (id) { return merged.has(id); }) ||
+                  typeof record.fingerprint !== 'string')
+                throw new Error('SESSION_CAREER_CONTRIBUTION_MISMATCH');
+              update[outboxKey(record)] = record;
+            }
+          }
+          if (Object.hasOwn(update, keys.active)) {
+            var old = saved[keys.active], next = update[keys.active];
+            var knownFinalized = merged || (latestFinalized?.namespace === scope.namespace &&
+              latestFinalized.sessionId === currentId && latestFinalized.groups);
+            var oldFinalized = knownFinalized && knownFinalized.has(String(old?.handId));
+            if (next && (knownFinalized ? knownFinalized.has(String(next.handId)) :
+                (await storage.get([keys.ids]))[keys.ids]?.includes(String(next.handId)))) {
+              next = null;
+              update[keys.active] = null;
+            }
+            if (old && old.compatibilityDocumentId && old.compatibilityDocumentId !== scope.documentId && !oldFinalized && !next) {
+              delete update[keys.active];
+            } else if (next) update[keys.active] = Object.assign({}, next, { compatibilityDocumentId: scope.documentId });
+          }
+          if (Object.hasOwn(update, keys.fingerprints)) update[keys.fingerprints] =
+            Array.from(new Set([...(saved[keys.fingerprints] || []), ...update[keys.fingerprints]])).slice(-5000);
+          if (Object.hasOwn(update, keys.signatures)) update[keys.signatures] =
+            Array.from(new Set([...(saved[keys.signatures] || []), ...update[keys.signatures]]));
+        }
+        if (intent === 'session-reset' || intent === 'finalized-session-snapshot' || intent === 'session-recovery-checkpoint')
+          update[keys.revision] = nextRoomRevision(saved[keys.revision]);
+        await storage.set(update);
+        if (intent === 'session-reset') latestFinalized = null;
+        else if (needsFinalized) latestFinalized = { namespace: scope.namespace, sessionId: currentId, groups: merged };
+        return { revision: update[keys.revision] ?? saved[keys.revision] };
+      });
+      rooms.set(scope.namespace, pending);
+      function release() { if (rooms.get(scope.namespace) === pending) rooms.delete(scope.namespace); }
+      pending.then(release, release);
+      return pending;
+    }
+    function nextRoomRevision(value) {
+      return Number.isSafeInteger(value) && value >= 0 ? value + 1 : 1;
+    }
+    async function initialize(keys, scope, request) {
+      var saved = await storage.get([keys.schema, keys.meta, keys.revision]);
+      var sameSchema = saved[keys.schema] === request.schema;
+      if (saved[keys.schema] > request.schema) throw new Error('SESSION_NEWER_SCHEMA');
+      var sessionId = sameSchema && restoreHistoricalSessionId(saved[keys.meta], scope.gameId, scope.sessionKey);
+      var update = {};
+      if (!sessionId) {
+        if (!restoreHistoricalSessionId(request.meta, scope.gameId, scope.sessionKey)) throw new Error('SESSION_INVALID_INITIALIZATION');
+        update[keys.meta] = request.meta;
+      }
+      if (!sameSchema) {
+        update[keys.schema] = request.schema;
+        update[keys.revision] = nextRoomRevision(saved[keys.revision]);
+        Object.assign(update, { [keys.live]: [], [keys.fingerprints]: [], [keys.signatures]: [],
+          [keys.ids]: [], [keys.active]: null, [keys.host]: null });
+      }
+      if (Object.keys(update).length) await storage.set(update);
+      return true;
+    }
+    return Object.freeze({ submit: submit });
+  }
   function createWriterGateway(options) {
     var scope = Object.freeze(Object.assign({}, options.scope));
     var origin = Object.freeze(Object.assign({}, options.origin));
@@ -187,6 +364,13 @@
           });
           return ticket;
         }
+        if (options.coordinate) {
+          options.coordinate(request, state, function (error) {
+            finish(error);
+            if (typeof callback === 'function') callback(error, ticket.inspect());
+          });
+          return ticket;
+        }
         chromeSet(request.update, function () {
           if (settled) return;
           var error = options.lastError();
@@ -304,5 +488,5 @@
     return meta && meta.gameId === gameId && meta.sessionKey === sessionKey && validHistoricalSessionId(meta.historicalSessionId)
       ? meta.historicalSessionId : null;
   }
-  return Object.freeze({ SESSION_STORAGE_PREFIXES: SESSION_STORAGE_PREFIXES, isSessionStorageKey: isSessionStorageKey, createWriterGateway: createWriterGateway, INVALIDATION: INVALIDATION, invalidationFor: invalidationFor, createPersistencePlanner: createPersistencePlanner, planPersistence: planPersistence, completePersistence: completePersistence, observePersistedRevision: observePersistedRevision, inspectPersistence: inspectPersistence, validHistoricalSessionId: validHistoricalSessionId, newHistoricalSessionId: newHistoricalSessionId, restoreHistoricalSessionId: restoreHistoricalSessionId });
+  return Object.freeze({ SESSION_STORAGE_PREFIXES: SESSION_STORAGE_PREFIXES, isSessionStorageKey: isSessionStorageKey, createWriterGateway: createWriterGateway, INVALIDATION: INVALIDATION, invalidationFor: invalidationFor, createPersistencePlanner: createPersistencePlanner, planPersistence: planPersistence, completePersistence: completePersistence, observePersistedRevision: observePersistedRevision, inspectPersistence: inspectPersistence, validHistoricalSessionId: validHistoricalSessionId, newHistoricalSessionId: newHistoricalSessionId, restoreHistoricalSessionId: restoreHistoricalSessionId, groupFinalized: groupFinalized, finalizedEdits: finalizedEdits, rebaseFinalizedEdits: rebaseFinalizedEdits, createRoomWriter: createRoomWriter });
 });

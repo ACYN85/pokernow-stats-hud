@@ -1,7 +1,7 @@
 /* Shared PokerNow game-page scope contract for one Chrome execution world. */
 (function (root) {
   'use strict';
-  var PNHUD_BUILD_ID = 'v1.7.0-compatibility-20261130-final';
+  var PNHUD_BUILD_ID = 'v1.7.1-compatibility-20261203-final';
   // Set only by the explicit local compatibility-candidate assembly.
   var PNHUD_COMPATIBILITY_ONLY = true;
   var PNHUD_COMPATIBILITY_PERSON_POLICY = "manual-opaque-ledger-v1";

@@ -1,15 +1,16 @@
-# V1.7.0 release notes
+# V1.7.1 release notes
 
-- **Capture and statistics.** Improved recognition of ordered deals, recovery after interrupted or rejected hands, and verification of blinds, antes, betting actions, showdown and ordinary pot awards. A fully proved foldout can count as soon as it ends on a table with 7–2 enabled.
-- **Session and Career.** Improved long-session responsiveness, durable write ordering and recovery. Replayed hand evidence is checked for duplicates. Historical counters retain the definitions in effect when the data was recorded.
-- **HUD, Leaderboard and Settings.** Clearer visibility controls and reorganized Settings. Supported Pot Odds retains its position and clips around recognized Session Log and Ledger panels. Hiding the HUD leaves tracking active.
-- **Utilities and widgets.** The popup offers a die, random integer and click counter with results scoped to the open popup. Optional table widgets offer dice, a random number, a click counter and Mini Roulette. Table-widget preferences and counter are saved separately for each table.
-- **Players and exports.** Exact-ID assigned names and explicit account grouping preserve individual identities, including players with the same nickname. Export an Individual or explicitly selected Combined Overall Career CSV (41 columns), or all participants in a selected saved Session (45 columns), including departed players. CSV includes recorded counters and opportunities. Import ID columns into spreadsheets as text. Use a supported backup format for recovery.
+- **HUD and Settings.** Refined appearance and visibility controls, including separate background opacity for the Seat HUD and Leaderboard. Improved panel sizing and position behavior across browser zoom levels.
+- **Widgets.** Added the Clock widget with Clock and Timer modes, including editable milliseconds for the countdown. Refined the Random number, Click counter and Mini Roulette controls. Widget settings and positions are saved per table.
+- **Hand capture.** An equivalent replacement on the same verified connection and source clock preserves already observed actions. A cleared ante no longer leaves an obsolete amount in effect when the opening independently proves zero funding.
+- **Session and Career.** The extension coordinates same-room Session writes. Independently accepted hands survive concurrent saves, and repeated observations of the same finalized hand are deduplicated. A recoverable Career write accompanies a durable Session publication.
+- **Player notes.** Concurrent changes to different notes are preserved. If two tabs edit the same saved revision, the first durable change wins. The other tab keeps its draft and shows the current saved note. A stale edit cannot restore a cleared note.
+- **Privacy.** The public runtime uses the ordinary WebSocket observation path. It does not include the optional DEV recorder or its consent and export controls. Broader page-network interception and raw frame logging have been removed.
 
-## Upgrade from V1.6
+## Upgrading from V1.7.0 or V1.6
 
-Update the existing installation in place so Chrome retains the extension ID and its local data. For an unpacked installation, preserve the loaded folder and reload the extension after replacing its runtime files, then refresh the table between hands. Loading a different folder can create a separate ID and data store. Uninstalling or clearing extension storage can remove access to saved data. The ZIP contains the extension files, with the manifest at the root.
+For an unpacked installation, keep the existing folder and extension ID. Extract the ZIP first, back up the old runtime, and update the files in the existing loaded directory. The new manifest uses `compatibilityWorkerV171.js` in place of `compatibilityWorkerRC44.js`. Remove the retired entry as part of the runtime update. In Chrome, reload the extension and refresh the table between hands.
 
-Before changing the installation, keep a private copy of the old runtime and a verified backup of the extension data. Career Backup v1/v2 covers Career history. Supported Person + Career Backup also covers portable identity metadata. Both formats omit notes, preferences and live Session checkpoints. Merge deduplicates matching Career records. Replace changes Career history and resets Session data through its explicit recovery workflow. Career and Session have separate durability boundaries. A process interrupted before a write or its recoverable outbox becomes durable can lose that contribution.
+Career Backup v1/v2 covers Career history. Supported Person + Career Backup includes portable identity metadata. Notes, preferences, widget positions and live Session checkpoints stay in the existing local installation. Uninstalling the extension or clearing its data can make those records unavailable.
 
-See the [compatibility matrix](COMPATIBILITY.md) for the circumstances that can withhold hands or delay 7–2 showdowns.
+See [Compatibility](COMPATIBILITY.md) for configurations that can withhold a hand or delay its publication.

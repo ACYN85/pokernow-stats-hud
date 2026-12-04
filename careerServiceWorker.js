@@ -6,6 +6,21 @@ var PNHUD_BUILD_ID = globalThis.PokerNowRuntimeScope && globalThis.PokerNowRunti
 
 importScripts('stats.js', 'careerStatsAggregator.js', 'filteredStats.js', 'statEvidence.js', 'careerContributionStore.js', 'playerIdentity.js', 'playerIdentityValidation.js', 'playerIdentityEligibility.js', 'careerIndexedStore.js', 'careerBackupPolicy.js', 'careerBackup.js');
 importScripts('playerIdentityStore.js');
+var compatibilityRoomWriter = typeof PokerSessionRuntime === 'undefined' ? null :
+  PokerSessionRuntime.createRoomWriter(chrome.storage.local, PokerCareerIndexedStore.outboxKey);
+var compatibilityNoteWriter = typeof PokerPlayerNotesStore === 'undefined' ? null :
+  PokerPlayerNotesStore.createWriter(chrome.storage.local);
+
+function compatibilityRoomScope(sender) {
+  if (!compatibilityRoomWriter || !PokerNowRuntimeScope.compatibilityOnly || !sender || sender.id !== chrome.runtime.id ||
+      sender.frameId !== 0 || !sender.documentId || sender.documentLifecycle !== 'active' || !sender.tab ||
+      !PokerNowRuntimeScope.isPokerNowGamePage(sender.url)) throw new Error('SESSION_WRITER_UNAUTHORIZED');
+  var page = new URL(sender.url);
+  var gameId = decodeURIComponent(page.pathname.split('/')[2]);
+  var sessionKey = page.hostname + ':' + gameId;
+  return { host: page.hostname, gameId: gameId, sessionKey: sessionKey,
+    namespace: 'game:' + encodeURIComponent(sessionKey), documentId: sender.documentId };
+}
 
 var careerServicePromise = null;
 var assignedNameStorePromise = null;
@@ -445,6 +460,26 @@ async function measuredCareerQueries(service, playerId) {
 }
 
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+  if (message && message.type === 'PNHUD_COMPATIBILITY_NOTE_WRITE_V1') {
+    Promise.resolve().then(function () {
+      compatibilityRoomScope(sender);
+      if (!compatibilityNoteWriter) throw Error('PLAYER_NOTE_WRITER_UNAVAILABLE');
+      return compatibilityNoteWriter(message);
+    }).then(function (value) { sendResponse({ ok: true, value: value }); },
+      function (error) { sendResponse({ ok: false, code: error.code || null }); });
+    return true;
+  }
+  if (message && message.type === 'PNHUD_COMPATIBILITY_SESSION_WRITE_V1') {
+    Promise.resolve().then(function () {
+      var scope = compatibilityRoomScope(sender);
+      if (message.careerRecords && (!Array.isArray(message.careerRecords) ||
+          message.careerRecords.some(function (record) { return Boolean(PokerCareerStatsAggregator.validateRecord(record)); })))
+        throw new Error('SESSION_INVALID_CAREER_CONTRIBUTION');
+      return compatibilityRoomWriter.submit(scope, message);
+    }).then(function (value) { sendResponse({ ok: true, value: value }); },
+      function (error) { sendResponse({ ok: false, error: String(error.message || error) }); });
+    return true;
+  }
   if (message && message.type === 'PNHUD_OPEN_PERSON_MANAGEMENT_V1') {
     if (!personManagementEnabled) { sendResponse({ ok: false, code: 'PERSON_FEATURE_DISABLED' }); return false; }
     if (!sender || sender.id !== chrome.runtime.id || sender.frameId !== 0 || sender.documentLifecycle !== 'active' || !sender.tab ||
